@@ -1,0 +1,8 @@
+.DS_Store
+.lake/
+crap/.lake/
+cov/.lake/
+app/.lake/
+app/ios/
+build/
+dist/

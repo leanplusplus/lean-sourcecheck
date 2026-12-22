@@ -1,0 +1,15 @@
+name = "sourcecheck"
+version = "0.1.0"
+defaultTargets = ["SourceCheck", "sourcecheck"]
+testDriver = "sourcecheck-test"
+
+[[lean_lib]]
+name = "SourceCheck"
+
+[[lean_exe]]
+name = "sourcecheck"
+root = "Main"
+
+[[lean_exe]]
+name = "sourcecheck-test"
+root = "Tests"

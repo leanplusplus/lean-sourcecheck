@@ -1,0 +1,23 @@
+name = "sourcecheck-app"
+defaultTargets = ["SourceCheckApp"]
+
+[[require]]
+name = "leannative"
+git = "https://github.com/LeanNative/leannative"
+rev = "e1af7669957b693b0ba89f73ae2d04755e34feb4"
+subDir = "framework/lean"
+
+[[require]]
+name = "sourcecheck"
+path = ".."
+
+[[lean_lib]]
+name = "SourceCheckApp"
+
+[[lean_exe]]
+name = "ios-project"
+root = "SourceCheckApp.Project"
+
+[[lean_exe]]
+name = "sourcecheck-app-test"
+root = "SourceCheckApp.Tests"

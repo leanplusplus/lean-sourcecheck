@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Unified CLI for lean-sourcecheck:
+#   - Robot-friendly JSON CLI: index, show, tree, axioms, crap, cov, snapshot, summary, query
+#   - Pure-Lean LeanNative Mac Catalyst GUI: gui [project-dir | snapshot.json]
+set -euo pipefail
+
+self="${BASH_SOURCE[0]}"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+repo="$(cd "$(dirname "$self")/.." && pwd)"
+
+find_project_root() {
+  local dir="$1"
+  while [ ! -f "$dir/lakefile.toml" ] && [ ! -f "$dir/lakefile.lean" ]; do
+    if [ "$dir" = "/" ]; then
+      echo "lean-sourcecheck: no lakefile found at or above $1" >&2
+      exit 1
+    fi
+    dir="$(dirname "$dir")"
+  done
+  printf '%s\n' "$dir"
+}
+
+cmd="${1:-help}"
+if [ $# -gt 0 ]; then shift; fi
+
+case "$cmd" in
+  build)
+    echo "lean-sourcecheck: building clocrap..."
+    (cd "$repo/crap" && lake build)
+    echo "lean-sourcecheck: building leancov..."
+    (cd "$repo/cov" && lake build)
+    echo "lean-sourcecheck: building sourcecheck CLI..."
+    (cd "$repo" && lake build)
+    echo "lean-sourcecheck: building LeanNative GUI app..."
+    (cd "$repo/app" && lake build SourceCheckApp ios-project sourcecheck-app-test)
+    echo "lean-sourcecheck: build complete."
+    ;;
+  index|show|tree|axioms)
+    root="$(find_project_root "$PWD")"
+    (cd "$root" && exec lake env lean --run "$repo/SourceCheck/Inspect.lean" "$cmd" "$@")
+    ;;
+  crap)
+    bin="$repo/crap/.lake/build/bin/clocrap"
+    [ -x "$bin" ] || { echo "lean-sourcecheck: clocrap not built (run 'lean-sourcecheck build')" >&2; exit 1; }
+    exec "$bin" "$@"
+    ;;
+  cov)
+    bin="$repo/cov/.lake/build/bin/leancov"
+    [ -x "$bin" ] || { echo "lean-sourcecheck: leancov not built (run 'lean-sourcecheck build')" >&2; exit 1; }
+    exec "$bin" "$@"
+    ;;
+  snapshot|summary|query)
+    bin="$repo/.lake/build/bin/sourcecheck"
+    [ -x "$bin" ] || { echo "lean-sourcecheck: sourcecheck not built (run 'lean-sourcecheck build')" >&2; exit 1; }
+    exec "$bin" "$cmd" "$@"
+    ;;
+  gui)
+    cache_dir="${HOME}/.cache/lean-sourcecheck"
+    snap="$cache_dir/snapshot.json"
+    mkdir -p "$cache_dir"
+    if [ $# -gt 0 ]; then
+      if [ -d "$1" ]; then
+        "$repo/.lake/build/bin/sourcecheck" snapshot "$1" --out "$snap"
+      elif [ -f "$1" ]; then
+        cp "$1" "$snap"
+      else
+        echo "lean-sourcecheck gui: not a directory or file: $1" >&2
+        exit 1
+      fi
+    fi
+    app_bundle="$repo/app/build/SourceCheck.app"
+    if [ -d "$app_bundle" ]; then
+      LEAN_SOURCECHECK_SNAPSHOT="$snap" LEAN_SOURCECHECK_BIN="$repo/bin/lean-sourcecheck" open -a "$app_bundle" --env LEAN_SOURCECHECK_SNAPSHOT --env LEAN_SOURCECHECK_BIN
+    else
+      echo "Snapshot prepared at: $snap"
+      echo "To build the Mac Catalyst app bundle, run LeanNative's build-ios with app/SourceCheckApp/Project.lean (APP_DIR=$repo/app SCHEME=SourceCheck)."
+    fi
+    ;;
+  --version|version)
+    echo "lean-sourcecheck 0.1.0"
+    ;;
+  help|--help|-h|*)
+    cat <<'EOF'
+lean-sourcecheck — robot-friendly CLI + LeanNative GUI for Lean 4 source analysis
+
+Usage:
+  lean-sourcecheck build
+  lean-sourcecheck index [--json]
+  lean-sourcecheck show <name|File.lean:line> [--json]
+  lean-sourcecheck tree <name> [--up] [--depth N] [--json]
+  lean-sourcecheck axioms [name] [--strict] [--json]
+  lean-sourcecheck crap [clocrap args...]
+  lean-sourcecheck cov [leancov args...]
+  lean-sourcecheck snapshot <project-dir> [--out <file>] [--lcov <file>] [--leancov <file>] [--diff <ref>] [--threshold <N>] [--no-index]
+  lean-sourcecheck summary <snapshot.json> [--json]
+  lean-sourcecheck query <snapshot.json> [--kind all|theorem|def|axiom|sorry] [--search <q>] [--over-threshold] [--json]
+  lean-sourcecheck gui [project-dir | snapshot.json]
+EOF
+    ;;
+esac
