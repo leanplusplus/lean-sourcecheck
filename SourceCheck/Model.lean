@@ -36,6 +36,77 @@ structure DeclInfo where
   usedBy : Array String := #[]
   deriving Repr, Inhabited, ToJson, FromJson
 
+/-- A single trust boundary / TCB point reachable in a Lean 4 package or entry point.
+Categories: `"extern"`, `"unsafe"`, `"implemented_by"`, `"declassify"`, `"axiom"`.
+Scopes: `"project"` (workspace module), `"dependency"` (external package), `"runtime_tcb"` (Init/Std/Lean/Lake). -/
+structure TrustPoint where
+  name : String
+  category : String
+  scope : String
+  module : String := ""
+  file : String := ""
+  line : Nat := 0
+  detail : String := ""
+  via : Array String := #[]
+  deriving Repr, Inhabited, ToJson, FromJson, BEq
+
+structure TrustPointCounts where
+  total : Nat := 0
+  externCount : Nat := 0
+  unsafeCount : Nat := 0
+  implementedByCount : Nat := 0
+  declassifyCount : Nat := 0
+  axiomCount : Nat := 0
+  deriving Repr, Inhabited, ToJson, FromJson, BEq
+
+def computeTrustPointCounts (tps : Array TrustPoint) : TrustPointCounts :=
+  tps.foldl (init := {}) fun acc tp =>
+    { total := acc.total + 1
+      externCount := acc.externCount + if tp.category == "extern" then 1 else 0
+      unsafeCount := acc.unsafeCount + if tp.category == "unsafe" then 1 else 0
+      implementedByCount := acc.implementedByCount + if tp.category == "implemented_by" then 1 else 0
+      declassifyCount := acc.declassifyCount + if tp.category == "declassify" then 1 else 0
+      axiomCount := acc.axiomCount + if tp.category == "axiom" then 1 else 0 }
+
+structure TrustPointsReport where
+  project : String
+  root : String
+  toolchain : String := ""
+  entry : Option String := none
+  includeRuntimeTcb : Bool := true
+  clean : Bool := true
+  projectCounts : TrustPointCounts := {}
+  dependencyCounts : TrustPointCounts := {}
+  runtimeTcbCounts : TrustPointCounts := {}
+  totalCounts : TrustPointCounts := {}
+  trustPoints : Array TrustPoint := #[]
+  deriving Repr, Inhabited, ToJson, FromJson
+
+def buildTrustPointsReport
+    (project root toolchain : String)
+    (entry : Option String)
+    (includeRuntimeTcb : Bool)
+    (allPoints : Array TrustPoint) : TrustPointsReport :=
+  let projPts := allPoints.filter (·.scope == "project")
+  let depPts := allPoints.filter (·.scope == "dependency")
+  let tcbPts := allPoints.filter (·.scope == "runtime_tcb")
+  let shown := if includeRuntimeTcb then allPoints else allPoints.filter (·.scope != "runtime_tcb")
+  let projectCounts := computeTrustPointCounts projPts
+  let dependencyCounts := computeTrustPointCounts depPts
+  let runtimeTcbCounts := computeTrustPointCounts tcbPts
+  let totalCounts := computeTrustPointCounts shown
+  { project
+    root
+    toolchain
+    entry
+    includeRuntimeTcb
+    clean := projectCounts.total == 0 && dependencyCounts.total == 0
+    projectCounts
+    dependencyCounts
+    runtimeTcbCounts
+    totalCounts
+    trustPoints := shown }
+
 structure IndexSnapshot where
   project : String
   root : String
@@ -46,7 +117,25 @@ structure IndexSnapshot where
   sorries : Array String := #[]
   projectAxioms : Array String := #[]
   nonStandardAxiomDecls : Array String := #[]
-  deriving Repr, Inhabited, ToJson, FromJson
+  trustPoints : Array TrustPoint := #[]
+  deriving Repr, Inhabited, ToJson
+
+instance : FromJson IndexSnapshot where
+  fromJson? j := do
+    let project ← j.getObjValAs? String "project"
+    let root ← j.getObjValAs? String "root"
+    let toolchain := (j.getObjValAs? String "toolchain").toOption.getD ""
+    let modules := (j.getObjValAs? (Array String) "modules").toOption.getD #[]
+    let declarations := (j.getObjValAs? (Array DeclInfo) "declarations").toOption.getD #[]
+    let topLevel := (j.getObjValAs? (Array String) "topLevel").toOption.getD #[]
+    let sorries := (j.getObjValAs? (Array String) "sorries").toOption.getD #[]
+    let projectAxioms := (j.getObjValAs? (Array String) "projectAxioms").toOption.getD #[]
+    let nonStandardAxiomDecls := (j.getObjValAs? (Array String) "nonStandardAxiomDecls").toOption.getD #[]
+    let trustPoints := (j.getObjValAs? (Array TrustPoint) "trustPoints").toOption.getD #[]
+    return {
+      project, root, toolchain, modules, declarations, topLevel,
+      sorries, projectAxioms, nonStandardAxiomDecls, trustPoints
+    }
 
 def IndexSnapshot.isClean (idx : IndexSnapshot) : Bool :=
   idx.sorries.isEmpty && idx.nonStandardAxiomDecls.isEmpty
@@ -125,6 +214,17 @@ declarations resting on non-standard axioms. -/
 def Snapshot.auditClean (s : Snapshot) : Bool :=
   match s.index with
   | some idx => idx.isClean
+  | none => false
+
+def Snapshot.allTrustPoints (s : Snapshot) : Array TrustPoint :=
+  (s.index.map (·.trustPoints)).getD #[]
+
+def Snapshot.nonTcbTrustPoints (s : Snapshot) : Array TrustPoint :=
+  s.allTrustPoints.filter (·.scope != "runtime_tcb")
+
+def Snapshot.trustPointsClean (s : Snapshot) : Bool :=
+  match s.index with
+  | some idx => !idx.trustPoints.any (·.scope != "runtime_tcb")
   | none => false
 
 def normalizeRelPath (p : String) : String :=

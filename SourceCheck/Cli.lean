@@ -14,11 +14,12 @@ open Lean
 def version : String := "0.1.0"
 
 def help : String :=
-  "sourcecheck " ++ version ++ " — unified Lean 4 proof/axiom, LOC/CRAP, and coverage CLI\n\n" ++
+  "sourcecheck " ++ version ++ " — unified Lean 4 proof/axiom, trust-points, LOC/CRAP, and coverage CLI\n\n" ++
   "usage:\n" ++
   "  sourcecheck snapshot <project-dir> [--out <file>] [--lcov <file>] [--leancov <file>] [--diff <ref>] [--threshold <N>] [--no-index]\n" ++
   "  sourcecheck summary <snapshot.json> [--json]\n" ++
   "  sourcecheck query <snapshot.json> [--kind all|theorem|def|axiom|sorry] [--search <q>] [--over-threshold] [--json]\n" ++
+  "  sourcecheck trust-points <snapshot.json> [--category all|extern|unsafe|implemented_by|declassify|axiom] [--project-only] [--search <q>] [--strict] [--json]\n" ++
   "  sourcecheck --version | --help\n"
 
 private def resolveRepoRoot : IO System.FilePath := do
@@ -68,20 +69,42 @@ def filterMetrics (s : Snapshot) (search : String) (overOnly : Bool) : Array Fun
     let searchOk := q.isEmpty || containsSub f.name.toLower q || containsSub f.file.toLower q
     overOk && searchOk
 
+def filterTrustPoints (s : Snapshot) (category : String) (includeRuntimeTcb : Bool) (search : String) : Array TrustPoint :=
+  let pts := s.allTrustPoints
+  let q := search.toLower
+  pts.filter fun tp =>
+    let scopeOk := includeRuntimeTcb || tp.scope != "runtime_tcb"
+    let catOk :=
+      match category with
+      | "all" | "" => true
+      | c => tp.category == c
+    let searchOk :=
+      q.isEmpty || containsSub tp.name.toLower q || containsSub tp.module.toLower q ||
+      containsSub tp.file.toLower q || containsSub tp.detail.toLower q
+    scopeOk && catOk && searchOk
+
 def summaryJson (s : Snapshot) : Json :=
   let declCount := (s.index.map (·.declarations.size)).getD 0
   let sorryCount := (s.index.map (·.sorries.size)).getD 0
   let nonStdCount := (s.index.map (·.nonStandardAxiomDecls.size)).getD 0
   let axiomCount := (s.index.map (·.projectAxioms.size)).getD 0
+  let allTps := s.allTrustPoints
+  let projTpCount := (allTps.filter (·.scope == "project")).size
+  let depTpCount := (allTps.filter (·.scope == "dependency")).size
+  let tcbTpCount := (allTps.filter (·.scope == "runtime_tcb")).size
   Json.mkObj [
     ("project", toJson s.project),
     ("root", toJson s.root),
     ("toolchain", toJson s.toolchain),
     ("auditClean", toJson s.auditClean),
+    ("trustPointsClean", toJson s.trustPointsClean),
     ("declarations", toJson declCount),
     ("sorries", toJson sorryCount),
     ("projectAxioms", toJson axiomCount),
     ("nonStandardAxiomDecls", toJson nonStdCount),
+    ("trustPointsProject", toJson projTpCount),
+    ("trustPointsDependency", toJson depTpCount),
+    ("trustPointsRuntimeTcb", toJson tcbTpCount),
     ("totalCodeLines", toJson (s.loc.map (·.totalCode))),
     ("branchCov", toJson (s.cov.map (·.branchCov))),
     ("lineCov", toJson (s.cov.map (·.lineCov))),
@@ -133,10 +156,19 @@ private def cmdSnapshot (args : List String) : IO UInt32 := do
   let mut idx : Option IndexSnapshot := none
   if !opts.noIndex then
     let inspectScript := repoRoot / "SourceCheck" / "Inspect.lean"
+    let elanLake := (← IO.getEnv "HOME").map (fun h => System.FilePath.mk h / ".elan" / "bin" / "lake")
+    let lakeCmd ← match elanLake with
+      | some p => if ← p.pathExists then pure p.toString else pure "lake"
+      | none => pure "lake"
     let out ← IO.Process.output {
-      cmd := "lake"
+      cmd := lakeCmd
       args := #["env", "lean", "--run", inspectScript.toString, "index", "--json"]
       cwd := some projPath
+      env := #[
+        ("ELAN_TOOLCHAIN", none), ("LEAN", none), ("LEAN_PATH", none),
+        ("LEAN_SRC_PATH", none), ("LEAN_SYSROOT", none), ("LAKE", none),
+        ("DYLD_LIBRARY_PATH", none), ("LD_LIBRARY_PATH", none)
+      ]
     }
     if out.exitCode == 0 then
       match Json.parse out.stdout with
@@ -261,6 +293,44 @@ private def cmdQuery (args : List String) : IO UInt32 := do
         IO.println s!"  CRAP={cs} CC={f.cc} {f.name} ({f.file}:{f.line})"
     return 0
 
+private structure TrustOpts where
+  file : Option String := none
+  category : String := "all"
+  search : String := ""
+  projectOnly : Bool := false
+  strict : Bool := false
+  asJson : Bool := false
+
+private partial def parseTrustOpts (args : List String) (o : TrustOpts := {}) : TrustOpts :=
+  match args with
+  | [] => o
+  | "--category" :: v :: tl => parseTrustOpts tl { o with category := v }
+  | "--search" :: v :: tl => parseTrustOpts tl { o with search := v }
+  | "--project-only" :: tl => parseTrustOpts tl { o with projectOnly := true }
+  | "--strict" :: tl => parseTrustOpts tl { o with strict := true }
+  | "--json" :: tl => parseTrustOpts tl { o with asJson := true }
+  | a :: tl =>
+    if a.startsWith "--" then parseTrustOpts tl o
+    else parseTrustOpts tl { o with file := o.file.orElse fun _ => some a }
+
+private def cmdTrustPoints (args : List String) : IO UInt32 := do
+  let opts := parseTrustOpts args
+  let some path := opts.file | IO.eprintln "sourcecheck trust-points: missing <snapshot.json>"; return 2
+  match ← readSnapshotFile path with
+  | .error e => IO.eprintln s!"sourcecheck: {e}"; return 1
+  | .ok s =>
+    let filteredAll := filterTrustPoints s opts.category true opts.search
+    let rep := buildTrustPointsReport s.project s.root s.toolchain none (!opts.projectOnly) filteredAll
+    if opts.asJson then
+      IO.println (toJson rep).pretty
+    else
+      let label := if rep.clean then "CLEAN" else "TRUST_POINTS_FOUND"
+      IO.println s!"trust-points ({s.project}): {rep.projectCounts.total} project, {rep.dependencyCounts.total} dependency, {rep.runtimeTcbCounts.total} runtime_tcb [{label}]"
+      for tp in rep.trustPoints do
+        let loc := if tp.line > 0 then s!" ({tp.file}:{tp.line})" else if !tp.module.isEmpty then s!" ({tp.module})" else ""
+        IO.println s!"  [{tp.scope}] {tp.category} {tp.name}{loc} — {tp.detail}"
+    return if opts.strict && !rep.clean then 1 else 0
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | [] | ["--help"] | ["-h"] => IO.print help; return 0
@@ -268,6 +338,7 @@ def main (args : List String) : IO UInt32 := do
   | "snapshot" :: rest => cmdSnapshot rest
   | "summary" :: rest => cmdSummary rest
   | "query" :: rest => cmdQuery rest
+  | "trust-points" :: rest => cmdTrustPoints rest
   | _ => IO.eprintln help; return 2
 
 end SourceCheck.Cli

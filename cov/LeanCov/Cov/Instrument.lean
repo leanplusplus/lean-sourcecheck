@@ -639,6 +639,14 @@ private def nonCompPrefixes : Array String :=
   #["Type ", "Sort", "Decidable", "Nonempty", "Subsingleton", "Inhabited",
     "Lean.Elab.", "Elab.", "CommandElab", "TermElab", "Macro"]
 
+private partial def stripQualPrefix (s : String) : String :=
+  let t := s.trimAscii.copy
+  if t.startsWith "@*? " then stripQualPrefix (t.drop 4).toString
+  else if t.startsWith "@pub " then stripQualPrefix (t.drop 5).toString
+  else if t.startsWith "@* " then stripQualPrefix (t.drop 3).toString
+  else if t.startsWith "@& " then stripQualPrefix (t.drop 3).toString
+  else t
+
 /-- Return `true` when a declaration's explicit return type is obviously non-computational (`Prop`, `Type`, `Sort`, `Decidable`). -/
 def isNonComputationalSig (sig : Syntax) (src : String) : Bool :=
   match findTypeSpec sig with
@@ -651,7 +659,7 @@ def isNonComputationalSig (sig : Syntax) (src : String) : Bool :=
       -- Examine the final codomain after the last `→` or `->`
       let afterColon := (raw.drop 1).toString.trimAscii.copy
       let parts := afterColon.splitOn "→"
-      let last := (parts.getLast?.getD afterColon).splitOn "->" |>.getLast?.getD afterColon |>.trimAscii.copy
+      let last := stripQualPrefix ((parts.getLast?.getD afterColon).splitOn "->" |>.getLast?.getD afterColon)
       last == "Prop" || last == "Type" || nonCompPrefixes.any (fun p => last.startsWith p)
     | _, _ => false
 
@@ -693,7 +701,7 @@ private def sigHasArrowOrDeferredReturn (sig : Syntax) (src : String) : Bool :=
     | some a, some b =>
       let bytes := src.toUTF8
       let raw := String.fromUTF8! (bytes.extract a.byteIdx (min b.byteIdx bytes.size))
-      let afterColon := (raw.drop 1).toString.trimAscii.copy
+      let afterColon := stripQualPrefix (raw.drop 1).toString
       containsSubstr afterColon "→" || containsSubstr afterColon "->" ||
         deferredReturnPrefixes.any fun p =>
           afterColon == p || afterColon.startsWith (p ++ " ") || afterColon.startsWith (p ++ ".")
@@ -1176,6 +1184,35 @@ def resolveSysroot (startDir? : Option System.FilePath := none) (envOverride? : 
       return p
   findSysroot
 
+private def addTermSyntaxIfMissing (env : Environment) (kind : SyntaxNodeKind) (tok : String)
+    (p : Parser) : Environment :=
+  let st := parserExtension.getState env
+  let already := match st.categories.find? `term with
+    | some cat => cat.kinds.contains kind
+    | none => false
+  if already then env
+  else
+    let env := parserExtension.addEntry env (.token tok)
+    let env := parserExtension.addEntry env (.kind kind)
+    parserExtension.addEntry env (.parser `term kind true p 1000)
+
+/-- Register Lean++ (`leanplusplus/lean4`) term syntax extensions (`@*`, `@*?`, `@pub`,
+`declassify%`, `claim%`, `contract_eposts%`) into the parser environment when absent so `leancov`
+built on upstream Lean 4 parses and instruments `@[secret]` / unique-ownership modules cleanly. -/
+private def registerLeanppSyntax (env : Environment) : Environment :=
+  let env := addTermSyntaxIfMissing env `Lean.Parser.Term.unique "@*"
+    (leadingNode `Lean.Parser.Term.unique 1024 (symbol "@* " >> termParser leadPrec))
+  let env := addTermSyntaxIfMissing env `Lean.Parser.Term.uniqueIf "@*?"
+    (leadingNode `Lean.Parser.Term.uniqueIf 1024 (symbol "@*? " >> termParser leadPrec))
+  let env := addTermSyntaxIfMissing env `Lean.Parser.Term.pub "@pub"
+    (leadingNode `Lean.Parser.Term.pub 1024 (symbol "@pub " >> termParser leadPrec))
+  let env := addTermSyntaxIfMissing env `Lean.Parser.Term.declassify "declassify%"
+    (leadingNode `Lean.Parser.Term.declassify maxPrec (symbol "declassify% " >> strLit >> ppSpace >> termParser maxPrec))
+  let env := addTermSyntaxIfMissing env `Lean.Parser.Term.claim "claim%"
+    (leadingNode `Lean.Parser.Term.claim maxPrec (symbol "claim% " >> strLit >> ppSpace >> termParser maxPrec))
+  addTermSyntaxIfMissing env `Lean.Parser.Term.contractEPosts "contract_eposts%"
+    (leadingNode `Lean.Parser.Term.contractEPosts 1024 (symbol "contract_eposts% " >> termParser))
+
 private initialize parserEnvCache : IO.Ref (Array (Array Name × Environment)) ← IO.mkRef #[]
 
 /-- Build (and memoize) a Lean parser environment loading `Init` plus any extra syntax-providing modules. -/
@@ -1188,6 +1225,7 @@ unsafe def loadParserEnv (extraImports : Array Name := #[]) : IO Environment := 
   initSearchPath (← resolveSysroot)
   let mods := #[{ module := `Init }] ++ norm.map fun m => { module := m }
   let env ← importModules mods {} (loadExts := true)
+  let env := registerLeanppSyntax env
   parserEnvCache.modify (·.push (norm, env))
   return env
 

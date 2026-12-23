@@ -21,6 +21,8 @@ lean-sourcecheck index --json
 lean-sourcecheck show My.Decl --json
 lean-sourcecheck tree My.Decl --depth 3 --json
 lean-sourcecheck axioms --strict --json
+lean-sourcecheck trust-points --json
+lean-sourcecheck trust-points My.Entry --project-only --strict --json
 
 # Multi-language LOC & CRAP:
 lean-sourcecheck crap --json --lcov lcov.info .
@@ -43,7 +45,7 @@ lean-sourcecheck query snapshot.json --over-threshold --json
 lean-sourcecheck gui /path/to/project
 ```
 
-Explores the unified `Snapshot` JSON across four tabs (**Overview**, **Explore**, **Axioms**, **CRAP & Coverage**) with clickable declaration navigation through dependencies and dependents. `SourceCheckApp.Spec` proves `tab < 4`, `kindFilter < 5`, and connects `auditClean` directly to `IndexSnapshot.sorries.isEmpty ∧ IndexSnapshot.nonStandardAxiomDecls.isEmpty`.
+Explores the unified `Snapshot` JSON across five tabs (**Overview**, **Explore**, **Axioms**, **CRAP & Coverage**, and **Trust Points**) with clickable declaration navigation through dependencies, dependents, and trust-point witness paths. `SourceCheckApp.Spec` proves `tab < 5`, `kindFilter < 5`, `trustCategoryFilter < 6`, and connects `auditClean` directly to `IndexSnapshot.sorries.isEmpty ∧ IndexSnapshot.nonStandardAxiomDecls.isEmpty`.
 
 ## License
 

@@ -5,7 +5,7 @@ import SourceCheckApp.App
 /-! # SourceCheckApp.Spec
 
 Formal UI invariants proved for `SourceCheckApp.app`:
-1. `tab` is always in `0..3` and `kindFilter` is always in `0..4`.
+1. `tab` is always in `0..4`, `kindFilter` is always in `0..4`, and `trustCategoryFilter` is always in `0..5`.
 2. `Snapshot.auditClean` is `true` if and only if an index is present with zero `sorry`
    declarations and zero declarations resting on non-standard axioms. -/
 
@@ -13,14 +13,18 @@ namespace SourceCheckApp
 open LeanNative SourceCheck
 
 def Inv (m : Model) : Prop :=
-  m.tab < 4 ∧ m.kindFilter < 5
+  m.tab < 5 ∧ m.kindFilter < 5 ∧ m.trustCategoryFilter < 6
 
-private theorem clampTab_lt_four (t : Nat) : clampTab t < 4 := by
+private theorem clampTab_lt_five (t : Nat) : clampTab t < 5 := by
   unfold clampTab
   split <;> omega
 
 private theorem clampKind_lt_five (k : Nat) : clampKind k < 5 := by
   unfold clampKind
+  split <;> omega
+
+private theorem clampTrustCategory_lt_six (c : Nat) : clampTrustCategory c < 6 := by
+  unfold clampTrustCategory
   split <;> omega
 
 theorem init_inv : Inv app.init := by
@@ -29,9 +33,11 @@ theorem init_inv : Inv app.init := by
 theorem update_inv (msg : Msg) (m : Model) (h : Inv m) : Inv (app.update msg m) := by
   cases msg with
   | selectTab t =>
-    exact ⟨clampTab_lt_four t, h.2⟩
+    exact ⟨clampTab_lt_five t, h.2.1, h.2.2⟩
   | setKindFilter k =>
-    exact ⟨h.1, clampKind_lt_five k⟩
+    exact ⟨h.1, clampKind_lt_five k, h.2.2⟩
+  | setTrustCategory c =>
+    exact ⟨h.1, h.2.1, clampTrustCategory_lt_six c⟩
   | scanProject =>
     dsimp [app, update]
     split <;> exact h

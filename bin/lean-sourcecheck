@@ -42,6 +42,25 @@ case "$cmd" in
     root="$(find_project_root "$PWD")"
     (cd "$root" && exec lake env lean --run "$repo/SourceCheck/Inspect.lean" "$cmd" "$@")
     ;;
+  trust-points)
+    # Supports:
+    #   lean-sourcecheck trust-points [entry] [--entry <name>] [--project-only] [--strict] [--json]
+    #   lean-sourcecheck trust-points <project-dir> [entry] [--entry <name>] [--project-only] [--strict] [--json]
+    #   lean-sourcecheck trust-points <snapshot.json> [--category ...] [--project-only] [--search ...] [--strict] [--json]
+    if [ $# -gt 0 ] && [ -f "$1" ] && [[ "$1" == *.json ]]; then
+      bin="$repo/.lake/build/bin/sourcecheck"
+      [ -x "$bin" ] || { echo "lean-sourcecheck: sourcecheck not built (run 'lean-sourcecheck build')" >&2; exit 1; }
+      exec "$bin" trust-points "$@"
+    elif [ $# -gt 0 ] && [ -d "$1" ]; then
+      target_dir="$1"
+      shift
+      root="$(find_project_root "$target_dir")"
+      (cd "$root" && exec lake env lean --run "$repo/SourceCheck/Inspect.lean" trust-points "$@")
+    else
+      root="$(find_project_root "$PWD")"
+      (cd "$root" && exec lake env lean --run "$repo/SourceCheck/Inspect.lean" trust-points "$@")
+    fi
+    ;;
   crap)
     bin="$repo/crap/.lake/build/bin/clocrap"
     [ -x "$bin" ] || { echo "lean-sourcecheck: clocrap not built (run 'lean-sourcecheck build')" >&2; exit 1; }
@@ -92,6 +111,7 @@ Usage:
   lean-sourcecheck show <name|File.lean:line> [--json]
   lean-sourcecheck tree <name> [--up] [--depth N] [--json]
   lean-sourcecheck axioms [name] [--strict] [--json]
+  lean-sourcecheck trust-points [project-dir | snapshot.json] [entry] [--entry <name>] [--project-only] [--strict] [--json]
   lean-sourcecheck crap [clocrap args...]
   lean-sourcecheck cov [leancov args...]
   lean-sourcecheck snapshot <project-dir> [--out <file>] [--lcov <file>] [--leancov <file>] [--diff <ref>] [--threshold <N>] [--no-index]
