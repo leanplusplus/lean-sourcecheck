@@ -2484,6 +2484,201 @@ package = \"caf\"
   ]) 0
   let _ ← IO.Process.output { cmd := "rm", args := #["-rf", dir.toString] }
 
+private unsafe def testSecretEffectThen : TM Unit := do
+  let env ← loadParserEnv
+  -- 1. Parser & instrumenter must handle Lean++ `@*`, `@*?`, `@pub`, `declassify%`, `@[secret]`
+  let secretSrc := "
+namespace SecretDemo
+
+@[secret]
+structure Key where
+  hi : UInt64
+  lo : UInt64
+
+def mixKey (k : @& Key) (flag : Bool) : @* Key :=
+  if flag then
+    { hi := k.hi ^^^ 0x55, lo := k.lo + 1 }
+  else
+    { hi := k.hi + 1, lo := k.lo ^^^ 0xAA }
+
+def consumeKey (k : @* Key) (flag : Bool) : @* Key :=
+  if flag then
+    { hi := k.hi ^^^ 1, lo := k.lo }
+  else
+    { hi := k.hi, lo := k.lo ^^^ 1 }
+
+def loopKey (k : @& Key) (rounds : Nat) : @* Key := Id.run do
+  let mut hi := k.hi
+  let mut lo := k.lo
+  let mut acc : UInt64 := 0
+  for i in [:rounds] do
+    if i % 2 == 0 then
+      hi := hi ^^^ lo
+    else
+      lo := lo + hi
+    acc := acc + 1
+  return { hi := hi ^^^ acc, lo }
+
+def matchKey (k : @& Key) (mode : Nat) : @pub UInt64 :=
+  match mode with
+  | 0 => declassify% \"zero-mode\" k.hi
+  | 1 => declassify% \"one-mode\" k.lo
+  | _ => declassify% \"xor-mode\" (k.hi ^^^ k.lo)
+
+def boolKey (k : @& Key) (a b : Bool) : UInt64 :=
+  if a && b then declassify% \"ab\" k.hi else declassify% \"not-ab\" k.lo
+
+end SecretDemo
+"
+  let res ← instrumentSource env "SecretDemo/Key.lean" secretSrc 0 {}
+  checkEq "secret module parses with zero errors" res.skippedReason none
+  for fnName in #["SecretDemo.mixKey", "SecretDemo.consumeKey", "SecretDemo.loopKey",
+                  "SecretDemo.matchKey", "SecretDemo.boolKey"] do
+    check s!"secret fn {fnName} instrumented" (res.functions.any (·.name == fnName))
+  check "secret module has >= 17 probe sites" (res.sites.size ≥ 17)
+
+  let mainSrc := "import SecretDemo.Key\ndef main : IO Unit := do\n  let k : @* SecretDemo.Key := { hi := 1, lo := 2 }\n  let _ := SecretDemo.mixKey k true\n  pure ()\n"
+  let mainRes ← instrumentSource env "Main.lean" mainSrc 0 { armMains := true }
+  checkEq "secret Main.lean parses cleanly" mainRes.skippedReason none
+  check "secret Main.lean armed with LeanCov.arm" mainRes.armedMain
+
+  -- 2. Verify DoSyntax elaborates through `Lean.effectThen (LeanCov.mark site)` whenever `Lean.effectThen` is in env
+  let dir : System.FilePath := ".lake/build/tmp_secret_effect_then"
+  let _ ← IO.Process.output { cmd := "rm", args := #["-rf", dir.toString] }
+  IO.FS.createDirAll dir
+  let elabCheckPath := dir / "CheckEffectThen.lean"
+  let elabCheckSrc := "import Lean
+import LeanCov.DoSyntax
+
+@[reducible] def Lean.effectThen.{u} {β : Type} {α : Type u} (_ : β) (k : Unit → α) : α := k ()
+
+def probeTerm (x : Nat) : Nat :=
+  if x > 0 then (leancov_term% 0 (x + 1)) else (leancov_term% 1 (0))
+
+def probeDo (x : Nat) : Id Nat := do
+  if x > 0 then
+    leancov_hit% 2
+    return x + 1
+  else
+    leancov_hit% 3
+    return 0
+
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  for nm in [`probeTerm, `probeDo] do
+    let some ci := env.find? nm | throwError \"missing {nm}\"
+    let used := ci.getUsedConstantsAsSet
+    unless used.contains `Lean.effectThen do
+      throwError \"{nm} did not elaborate through Lean.effectThen\"
+    unless used.contains `LeanCov.mark do
+      throwError \"{nm} did not elaborate through LeanCov.mark\"
+    if used.contains `LeanCov.hit then
+      throwError \"{nm} unexpectedly used closure-based LeanCov.hit\"
+"
+  IO.FS.writeFile elabCheckPath elabCheckSrc
+  let dynExt := if System.Platform.isOSX then "dylib" else if System.Platform.isWindows then "dll" else "so"
+  let elabOut ← IO.Process.output {
+    cmd := "lake"
+    args := #["env", "lean",
+      s!"--load-dynlib=.lake/build/lib/libleancov_rt.{dynExt}",
+      s!"--load-dynlib=.lake/build/lib/lean/leancov_LeanCov_Runtime.{dynExt}",
+      elabCheckPath.toString]
+  }
+  check "DoSyntax emits Lean.effectThen + LeanCov.mark (no LeanCov.hit closure)" (elabOut.exitCode == 0)
+    s!"{elabOut.stdout}{elabOut.stderr}"
+
+  -- 3. End-to-end @[secret] integration test against `leanplusplus/lean4:v4.38.0-lnpp.2` when installed
+  let tcOut ← IO.Process.output { cmd := "elan", args := #["toolchain", "list"] }
+  let lnppTc := "leanplusplus/lean4:v4.38.0-lnpp.2"
+  if tcOut.exitCode == 0 && (tcOut.stdout.splitOn lnppTc).length > 1 then
+    let pkg := dir / "secret_pkg"
+    let staged := dir / "secret_staged"
+    let sitesFile := dir / "secret_sites.json"
+    let profFile := dir / "secret.cov"
+    IO.FS.createDirAll (pkg / "SecretDemo")
+    IO.FS.writeFile (pkg / "lean-toolchain") (lnppTc ++ "\n")
+    IO.FS.writeFile (pkg / "lakefile.toml")
+      "name = \"secret_pkg\"\ndefaultTargets = [\"SecretDemo\", \"secret_pkg\"]\n\n[[lean_lib]]\nname = \"SecretDemo\"\n\n[[lean_exe]]\nname = \"secret_pkg\"\nroot = \"Main\"\n"
+    IO.FS.writeFile (pkg / "SecretDemo.lean") "import SecretDemo.Key\n"
+    IO.FS.writeFile (pkg / "SecretDemo" / "Key.lean") (secretSrc ++ "
+namespace SecretDemo
+
+def bufRoundtrip (flag : Bool) : UInt8 := Id.run do
+  let mut b := SecretBuffer.alloc 4
+  if flag then
+    b := SecretBuffer.uset b 0 0x42
+  else
+    b := SecretBuffer.uset b 0 0x24
+  let v := declassify% \"test-buf-out\" (SecretBuffer.uget b 0)
+  let _ := SecretBuffer.wipe b
+  return v
+
+end SecretDemo
+")
+    IO.FS.writeFile (pkg / "Main.lean") "import SecretDemo
+
+def main : IO Unit := do
+  let k : @* SecretDemo.Key := { hi := 0x1234, lo := 0x5678 }
+  let k1 := SecretDemo.mixKey k true
+  let k2 := SecretDemo.consumeKey k1 false
+  let k3 := SecretDemo.loopKey k2 4
+  let r1 := SecretDemo.matchKey k3 0
+  let r2 := SecretDemo.boolKey k3 true false
+  let r3 := SecretDemo.bufRoundtrip true
+  IO.println s!\"r1={r1} r2={r2} r3={r3}\"
+"
+    let stageExit ← LeanCov.CLI.runCLI [
+      "stage", "--pkg", pkg.toString, "--out", staged.toString,
+      "--leancov", ".", "--src-dir", "SecretDemo", "--sites", sitesFile.toString
+    ]
+    checkEq "@[secret] package stages cleanly" stageExit 0
+    let manifest ← needE "parse @[secret] sites.json" id
+      (Json.parse (← IO.FS.readFile sitesFile) >>= fromJson? : Except String Manifest)
+    checkEq "@[secret] stage skipped 0 files" manifest.skippedFiles.size 0
+    check "@[secret] stage armed Main.lean" manifest.armOnMain
+    check "@[secret] stage instrumented all 6 secret fns" (manifest.functions.size ≥ 6)
+
+    let buildOut ← IO.Process.output {
+      cmd := "lake"
+      args := #["build"]
+      cwd := some staged
+      env := #[("LEAN_NUM_THREADS", some "6")]
+    }
+    check "@[secret] staged package builds with zero closure-capture errors" (buildOut.exitCode == 0)
+      s!"{buildOut.stdout}{buildOut.stderr}"
+    if buildOut.exitCode == 0 then
+      let binPath := staged / ".lake" / "build" / "bin" / "secret_pkg"
+      let runExit ← LeanCov.CLI.runCLI [
+        "run", "--sites", sitesFile.toString, "--profile", profFile.toString, "--", binPath.toString
+      ]
+      checkEq "@[secret] instrumented binary runs cleanly" runExit 0
+      let hits ← readProfile profFile
+      let siteHitsFor (declSub : String) (kind : BranchKind) : Array UInt64 :=
+        manifest.sites.filter (fun s => (s.decl.splitOn declSub).length > 1 && s.kind == kind)
+          |>.map (fun s => hits.getD s.id 0)
+      -- mixKey called once with flag=true => if.then=1, if.else=0
+      checkEq "@[secret] mixKey if.then hit once" (siteHitsFor "mixKey" .ifThen) #[1]
+      checkEq "@[secret] mixKey if.else hit 0" (siteHitsFor "mixKey" .ifElse) #[0]
+      -- consumeKey called once with flag=false => if.then=0, if.else=1
+      checkEq "@[secret] consumeKey if.then hit 0" (siteHitsFor "consumeKey" .ifThen) #[0]
+      checkEq "@[secret] consumeKey if.else hit once" (siteHitsFor "consumeKey" .ifElse) #[1]
+      -- loopKey called once with rounds=4 => loop.body=4, loop.skip=0, if.then=2 (i=0,2), if.else=2 (i=1,3)
+      checkEq "@[secret] loopKey loop.body hit 4 times" (siteHitsFor "loopKey" .loopBody) #[4]
+      checkEq "@[secret] loopKey loop.skip hit 0" (siteHitsFor "loopKey" .loopSkip) #[0]
+      checkEq "@[secret] loopKey if.then hit 2 times" (siteHitsFor "loopKey" .ifThen) #[2]
+      checkEq "@[secret] loopKey if.else hit 2 times" (siteHitsFor "loopKey" .ifElse) #[2]
+      -- matchKey called once with mode=0 => match.arm hits = #[1, 0, 0]
+      checkEq "@[secret] matchKey match arms [1,0,0]" (siteHitsFor "matchKey" .matchArm) #[1, 0, 0]
+      -- boolKey called once with true && false => if.then=0, if.else=1
+      checkEq "@[secret] boolKey if.then hit 0" (siteHitsFor "boolKey" .ifThen) #[0]
+      checkEq "@[secret] boolKey if.else hit 1" (siteHitsFor "boolKey" .ifElse) #[1]
+      -- bufRoundtrip called once with flag=true => if.then=1, if.else=0
+      checkEq "@[secret] bufRoundtrip if.then hit 1" (siteHitsFor "bufRoundtrip" .ifThen) #[1]
+      checkEq "@[secret] bufRoundtrip if.else hit 0" (siteHitsFor "bufRoundtrip" .ifElse) #[0]
+
+  let _ ← IO.Process.output { cmd := "rm", args := #["-rf", dir.toString] }
+
 unsafe def main : IO UInt32 :=
   runMain "leancov-test" do
     runTest "types & binary profiles" testTypesAndProfiles
@@ -2496,6 +2691,7 @@ unsafe def main : IO UInt32 :=
     runTest "v0.4.0 leancov test & parallel mutate e2e" testConfigAndTestCLI
     runTest "v0.5.0 const/result mut, dead graph & PR diff HTML" testV050Features
     runTest "v0.6.0 CAF dead graph, subcommand help & PR test flags" testV060Features
+    runTest "non-closure Lean.effectThen probes for @[secret] modules" testSecretEffectThen
     runTest "fuzz primitives & mutator" testFuzzPrimitives
     runTest "exact binary runtime counters (ground truth)" testExactRuntimeCounters
     runTest "AST mutation engine & mutate CLI" testMutateEngineAndCLI

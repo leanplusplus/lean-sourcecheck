@@ -141,6 +141,276 @@ private def resolveModFile (root : System.FilePath) (mod : Name) : IO String := 
   if ← (root / rel).pathExists then return rel
   return rel
 
+private def isStdlibMod (mod : Name) : Bool :=
+  match mod.getRoot with
+  | .str .anonymous s => s == "Init" || s == "Std" || s == "Lean" || s == "Lake"
+  | _ => false
+
+private def modOfDecl (env : Environment) (n : Name) : Name :=
+  match env.getModuleIdxFor? n with
+  | some idx =>
+    if h : idx.toNat < env.header.moduleNames.size then
+      env.header.moduleNames[idx.toNat]
+    else Name.anonymous
+  | none => Name.anonymous
+
+private def classifyModScope (projectSet : Std.HashSet String) (mod : Name) : String :=
+  if projectSet.contains mod.toString then "project"
+  else if mod.isAnonymous || isStdlibMod mod then "runtime_tcb"
+  else "dependency"
+
+private def scopeRank : String → Nat
+  | "project" => 0
+  | "dependency" => 1
+  | _ => 2
+
+private def fmtExternEntry : ExternEntry → String
+  | .standard b fn => if b == `all then fn else s!"{b}:{fn}"
+  | .inline b pat => s!"inline({b}): {pat}"
+  | .adhoc b => s!"adhoc({b})"
+  | .opaque => "opaque"
+
+private def externDetail (env : Environment) (n : Name) : String :=
+  match getExternAttrData? env n with
+  | some data =>
+    let parts := data.entries.map fmtExternEntry
+    if parts.isEmpty then "extern" else ", ".intercalate parts
+  | none => "extern"
+
+private partial def enclosingDeclName (env : Environment) (n : Name) : Name :=
+  match n with
+  | .str p s =>
+    if (s == "_unsafe_rec" || s.startsWith "match_" || s.startsWith "_proof_" ||
+        s.startsWith "_sunfold" || s.startsWith "_cstage") && env.contains p then
+      enclosingDeclName env p
+    else n
+  | _ => n
+
+private partial def collectDeclassReasonsExpr (e : Expr) (acc : Array String := #[]) : Array String :=
+  match e with
+  | .app .. =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs
+    let acc :=
+      match fn with
+      | .const nm _ =>
+        if nm == `lcDeclassify || nm == `lcDeclassify._redArg then
+          let reasonOpt := args.findSome? fun a =>
+            match a with
+            | .lit (.strVal s) => some s
+            | _ => none
+          let r := reasonOpt.getD "<dynamic>"
+          if acc.contains r then acc else acc.push r
+        else acc
+      | _ => acc
+    args.foldl (fun a arg => collectDeclassReasonsExpr arg a) (collectDeclassReasonsExpr fn acc)
+  | .lam _ t b _ => collectDeclassReasonsExpr b (collectDeclassReasonsExpr t acc)
+  | .forallE _ t b _ => collectDeclassReasonsExpr b (collectDeclassReasonsExpr t acc)
+  | .letE _ t v b _ => collectDeclassReasonsExpr b (collectDeclassReasonsExpr v (collectDeclassReasonsExpr t acc))
+  | .mdata _ inner => collectDeclassReasonsExpr inner acc
+  | .proj _ _ inner => collectDeclassReasonsExpr inner acc
+  | _ => acc
+
+private def declassifyReasonsOf (ci : ConstantInfo) : Array String :=
+  let fromType := collectDeclassReasonsExpr ci.type #[]
+  match ci.value? with
+  | some v => collectDeclassReasonsExpr v fromType
+  | none => fromType
+
+private def isSkippableInternalUnsafe (env : Environment) (n : Name) : Bool :=
+  if n.isInternalDetail then true
+  else
+    let s := n.toString
+    if containsSub s "._proof_" || containsSub s "._unsafe_rec" ||
+       containsSub s ".match_" || containsSub s ".eq_" ||
+       containsSub s ".recOn" || containsSub s ".casesOn" ||
+       containsSub s ".noConfusion" || containsSub s ".brecOn" ||
+       containsSub s ".below" || containsSub s ".ibelow" ||
+       containsSub s ".sizeOf_spec" || containsSub s ".injEq" ||
+       containsSub s ".inj" then true
+    else
+      match env.find? n with
+      | some (.ctorInfo _) | some (.recInfo _) => true
+      | _ => false
+
+private structure TrustPointRec where
+  name : String
+  category : String
+  scope : String
+  module : String
+  file : String
+  line : Nat
+  detail : String
+  via : Array String
+  deriving ToJson
+
+private structure TrustCountsRec where
+  total : Nat := 0
+  externCount : Nat := 0
+  unsafeCount : Nat := 0
+  implementedByCount : Nat := 0
+  declassifyCount : Nat := 0
+  axiomCount : Nat := 0
+  deriving ToJson
+
+private def countTrustRecs (tps : Array TrustPointRec) : TrustCountsRec :=
+  tps.foldl (init := {}) fun acc tp =>
+    { total := acc.total + 1
+      externCount := acc.externCount + if tp.category == "extern" then 1 else 0
+      unsafeCount := acc.unsafeCount + if tp.category == "unsafe" then 1 else 0
+      implementedByCount := acc.implementedByCount + if tp.category == "implemented_by" then 1 else 0
+      declassifyCount := acc.declassifyCount + if tp.category == "declassify" then 1 else 0
+      axiomCount := acc.axiomCount + if tp.category == "axiom" then 1 else 0 }
+
+private def reconstructVia (parent : Std.HashMap Name (Option Name)) (target : Name) : Array String := Id.run do
+  let mut rev : Array String := #[]
+  let mut cur := target
+  for _ in [:32] do
+    match parent.get? cur with
+    | some (some p) =>
+      rev := rev.push cur.toString
+      cur := p
+    | some none =>
+      if !rev.isEmpty then rev := rev.push cur.toString
+      break
+    | none => break
+  return rev.reverse
+
+private def collectTrustPoints (env : Environment) (projectSet : Std.HashSet String)
+    (roots : Array Name) : Array TrustPointRec := Id.run do
+  -- BFS over kernel dependencies + implemented_by + partial _unsafe_rec
+  let mut parent : Std.HashMap Name (Option Name) := {}
+  let mut queue : Array Name := #[]
+  for r in roots do
+    if !parent.contains r then
+      parent := parent.insert r none
+      queue := queue.push r
+  let mut qHead : Nat := 0
+  while qHead < queue.size do
+    let cur := queue[qHead]!
+    qHead := qHead + 1
+    if let some impl := Compiler.getImplementedBy? env cur then
+      if !parent.contains impl then
+        parent := parent.insert impl (some cur)
+        queue := queue.push impl
+    let ur := cur ++ `_unsafe_rec
+    if env.contains ur && !parent.contains ur then
+      parent := parent.insert ur (some cur)
+      queue := queue.push ur
+    if let some ci := env.find? cur then
+      for u in ci.getUsedConstantsAsSet do
+        if !parent.contains u then
+          parent := parent.insert u (some cur)
+          queue := queue.push u
+
+  let mut out : Array TrustPointRec := #[]
+  let mut seenKey : Std.HashSet (String × String) := {}
+  let mut declassReasons : Std.HashMap Name (Array String × Array String) := {}
+
+  let mkLoc (nm orig : Name) : (String × String × Nat) :=
+    let mod := modOfDecl env nm
+    let modStr := if mod.isAnonymous then "" else mod.toString
+    let file := if mod.isAnonymous then "" else modToRelLean mod
+    let line := match Lean.declRangeExt.find? env nm with
+      | some rs => rs.selectionRange.pos.line
+      | none =>
+        match Lean.declRangeExt.find? env orig with
+        | some rs => rs.selectionRange.pos.line
+        | none => 0
+    (modStr, file, line)
+
+  for n in queue do
+    if n == `lcDeclassify || n == `lcDeclassify._redArg then continue
+    let some ci := env.find? n | continue
+    let via := reconstructVia parent n
+    let mod := modOfDecl env n
+    let baseScope := classifyModScope projectSet mod
+    let (modStr, file, line) := mkLoc n n
+
+    -- 1. extern
+    if !n.isInternalDetail && (isExtern env n || (getExternAttrData? env n).isSome) then
+      let key := (n.toString, "extern")
+      if !seenKey.contains key then
+        seenKey := seenKey.insert key
+        out := out.push {
+          name := n.toString, category := "extern", scope := baseScope
+          module := modStr, file, line, detail := externDetail env n, via
+        }
+
+    -- 2. unsafe
+    if ci.isUnsafe && !isSkippableInternalUnsafe env n then
+      let key := (n.toString, "unsafe")
+      if !seenKey.contains key then
+        seenKey := seenKey.insert key
+        out := out.push {
+          name := n.toString, category := "unsafe", scope := baseScope
+          module := modStr, file, line, detail := s!"unsafe {kindOfInfo env ci}", via
+        }
+
+    -- 3. implemented_by
+    if let some target := Compiler.getImplementedBy? env n then
+      let key := (n.toString, "implemented_by")
+      if !seenKey.contains key then
+        seenKey := seenKey.insert key
+        out := out.push {
+          name := n.toString, category := "implemented_by", scope := baseScope
+          module := modStr, file, line, detail := s!"implemented_by {target}", via
+        }
+
+    -- 4. declassify% (attributed to enclosing user decl when inside _unsafe_rec / match_N)
+    let used := ci.getUsedConstantsAsSet
+    if used.contains `lcDeclassify || used.contains `lcDeclassify._redArg then
+      let disp := enclosingDeclName env n
+      let reasons := declassifyReasonsOf ci
+      let (prevR, prevVia) := declassReasons.getD disp (#[], via)
+      let mergedR := reasons.foldl (fun acc r => if acc.contains r then acc else acc.push r) prevR
+      let chosenVia := if prevVia.isEmpty || via.size < prevVia.size then via else prevVia
+      declassReasons := declassReasons.insert disp (mergedR, chosenVia)
+
+    -- 5. non-standard axiom
+    if let .axiomInfo _ := ci then
+      if !isStdAxiom n.toString then
+        let axScope :=
+          if baseScope != "runtime_tcb" then baseScope
+          else
+            let callerScope := match parent.get? n with
+              | some (some p) => classifyModScope projectSet (modOfDecl env p)
+              | _ => "runtime_tcb"
+            if callerScope != "runtime_tcb" then callerScope
+            else if n == ``sorryAx then "project"
+            else "runtime_tcb"
+        let key := (n.toString, "axiom")
+        if !seenKey.contains key then
+          seenKey := seenKey.insert key
+          let det := if n == ``sorryAx then "sorryAx" else "non-standard axiom"
+          out := out.push {
+            name := n.toString, category := "axiom", scope := axScope
+            module := modStr, file, line, detail := det, via
+          }
+
+  -- Emit merged declassify% entries
+  for (disp, (reasons, via)) in declassReasons.toList do
+    let key := (disp.toString, "declassify")
+    if !seenKey.contains key then
+      seenKey := seenKey.insert key
+      let mod := modOfDecl env disp
+      let sc := classifyModScope projectSet mod
+      let (modStr, file, line) := mkLoc disp disp
+      let det :=
+        if reasons.isEmpty then "declassify%"
+        else "reason: " ++ ", ".intercalate reasons.toList
+      out := out.push {
+        name := disp.toString, category := "declassify", scope := sc
+        module := modStr, file, line, detail := det, via
+      }
+
+  return out.qsort fun a b =>
+    let ra := scopeRank a.scope
+    let rb := scopeRank b.scope
+    if ra != rb then ra < rb
+    else if a.category != b.category then a.category < b.category
+    else a.name < b.name
+
 private structure DeclRec where
   name : String
   kind : String
@@ -225,6 +495,8 @@ private def buildIndex (root : System.FilePath) : IO (Json × Array DeclRec) := 
     if kind == "axiom" then projectAxioms := projectAxioms.push n.toString
     if !nonStd.isEmpty then nonStdDecls := nonStdDecls.push n.toString
 
+  let roots := projectNames.map (·.1)
+  let trustPoints := collectTrustPoints env projectSet roots
   let recsSorted := recs.qsort (fun a b => a.name < b.name)
   let project := root.fileName.getD "project"
   let toolchain ←
@@ -240,9 +512,65 @@ private def buildIndex (root : System.FilePath) : IO (Json × Array DeclRec) := 
     ("topLevel", toJson (topLevel.qsort (· < ·))),
     ("sorries", toJson (sorries.qsort (· < ·))),
     ("projectAxioms", toJson (projectAxioms.qsort (· < ·))),
-    ("nonStandardAxiomDecls", toJson (nonStdDecls.qsort (· < ·)))
+    ("nonStandardAxiomDecls", toJson (nonStdDecls.qsort (· < ·))),
+    ("trustPoints", toJson trustPoints)
   ]
   return (idxJson, recsSorted)
+
+private def buildTrustPoints (root : System.FilePath) (entryOpt : Option String)
+    (includeRuntimeTcb : Bool) : IO (Except String (Json × Bool × Array TrustPointRec)) := do
+  let (env, loadedMods, _notes) ← loadProjectEnv
+  let projectSet : Std.HashSet String := loadedMods.foldl (fun s m => s.insert m.toString) {}
+  let mut projectNames : Array Name := #[]
+  for i in [:env.header.moduleNames.size] do
+    let mod := env.header.moduleNames[i]!
+    if !projectSet.contains mod.toString then continue
+    let md := env.header.moduleData[i]!
+    for ci in md.constants do
+      if isUserDecl env ci.name then
+        projectNames := projectNames.push ci.name
+
+  let (roots, resolvedEntry) ← match entryOpt with
+    | none => pure (projectNames, none)
+    | some target =>
+      let exact := target.toName
+      if env.contains exact then
+        pure (#[exact], some exact.toString)
+      else
+        match projectNames.find? (fun n => n.toString == target || n.toString.endsWith ("." ++ target)) with
+        | some n => pure (#[n], some n.toString)
+        | none => return .error s!"declaration not found: {target}"
+
+  let allPoints := collectTrustPoints env projectSet roots
+  let projPts := allPoints.filter (·.scope == "project")
+  let depPts := allPoints.filter (·.scope == "dependency")
+  let tcbPts := allPoints.filter (·.scope == "runtime_tcb")
+  let shown := if includeRuntimeTcb then allPoints else allPoints.filter (·.scope != "runtime_tcb")
+  let projCounts := countTrustRecs projPts
+  let depCounts := countTrustRecs depPts
+  let tcbCounts := countTrustRecs tcbPts
+  let totalCounts := countTrustRecs shown
+  let clean := projCounts.total == 0 && depCounts.total == 0
+
+  let project := root.fileName.getD "project"
+  let toolchain ←
+    if ← (root / "lean-toolchain").pathExists then
+      pure (← IO.FS.readFile (root / "lean-toolchain")).trimAscii.toString
+    else pure ""
+  let repJson := Json.mkObj [
+    ("project", toJson project),
+    ("root", toJson root.toString),
+    ("toolchain", toJson toolchain),
+    ("entry", toJson resolvedEntry),
+    ("includeRuntimeTcb", toJson includeRuntimeTcb),
+    ("clean", toJson clean),
+    ("projectCounts", toJson projCounts),
+    ("dependencyCounts", toJson depCounts),
+    ("runtimeTcbCounts", toJson tcbCounts),
+    ("totalCounts", toJson totalCounts),
+    ("trustPoints", toJson shown)
+  ]
+  return .ok (repJson, clean, shown)
 
 private def findTarget (recs : Array DeclRec) (target : String) : Option DeclRec :=
   match target.splitOn ":" with
@@ -284,21 +612,30 @@ private def parseDepth (args : List String) : Nat :=
   | _ :: rest => parseDepth rest
   | [] => 3
 
+private def parseEntryFlag : List String → Option String
+  | "--entry" :: v :: _ => some v
+  | _ :: rest => parseEntryFlag rest
+  | [] => none
+
 private def usage : String :=
   "usage:\n" ++
   "  Inspect.lean index [--json]\n" ++
   "  Inspect.lean show <name|File.lean:line> [--json]\n" ++
   "  Inspect.lean tree <name> [--up] [--depth N] [--json]\n" ++
-  "  Inspect.lean axioms [name] [--strict] [--json]"
+  "  Inspect.lean axioms [name] [--strict] [--json]\n" ++
+  "  Inspect.lean trust-points [entry] [--entry <name>] [--project-only] [--strict] [--json]"
 
 def run (args : List String) : IO UInt32 := do
   let root ← IO.currentDir
   let asJson := args.contains "--json"
   let strict := args.contains "--strict"
+  let projectOnly := args.contains "--project-only"
   let up := args.contains "--up"
   let depth := parseDepth args
+  let entryFlag := parseEntryFlag args
   let rec posArgs : List String → List String
     | "--depth" :: _ :: tl => posArgs tl
+    | "--entry" :: _ :: tl => posArgs tl
     | a :: tl => if a.startsWith "--" then posArgs tl else a :: posArgs tl
     | [] => []
   let words := posArgs args
@@ -363,6 +700,25 @@ def run (args : List String) : IO UInt32 := do
         for r in selected do
           IO.println s!"{r.kind} {r.name} ({r.file}:{r.line}): {", ".intercalate r.nonStandardAxioms.toList}"
     return if strict && bad then 1 else 0
+  | "trust-points" :: rest =>
+    let entryOpt := entryFlag.orElse fun _ => rest.head?
+    match ← buildTrustPoints root entryOpt (!projectOnly) with
+    | .error msg =>
+      IO.eprintln s!"sourcecheck: {msg}"
+      return 1
+    | .ok (repJson, clean, shown) =>
+      if asJson then
+        IO.println repJson.pretty
+      else
+        let proj := shown.filter (·.scope == "project")
+        let deps := shown.filter (·.scope == "dependency")
+        let tcb := shown.filter (·.scope == "runtime_tcb")
+        let label := entryOpt.getD (root.fileName.getD "project")
+        IO.println s!"trust-points ({label}): {proj.size} project, {deps.size} dependency, {tcb.size} runtime_tcb [{if clean then "CLEAN" else "TRUST_POINTS_FOUND"}]"
+        for tp in shown do
+          let loc := if tp.line > 0 then s!" ({tp.file}:{tp.line})" else if !tp.module.isEmpty then s!" ({tp.module})" else ""
+          IO.println s!"  [{tp.scope}] {tp.category} {tp.name}{loc} — {tp.detail}"
+      return if strict && !clean then 1 else 0
   | _ =>
     IO.eprintln usage
     return 2

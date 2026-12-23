@@ -7,8 +7,8 @@ import SourceCheck.Cli
 Pure-Lean Elm-architecture GUI for `lean-sourcecheck`, rendered via LeanNative
 (Mac Catalyst + iOS). All analysis runs in the robot-friendly CLI (`sourcecheck`),
 which writes a unified `Snapshot` JSON file; this GUI explores that snapshot visually
-with tabs for Overview, Explore, Axioms, and CRAP & Coverage, plus clickable
-declaration navigation (dependencies and dependents). -/
+with tabs for Overview, Explore, Axioms, CRAP & Coverage, and Trust Points, plus clickable
+declaration navigation (dependencies, dependents, and trust-point witness paths). -/
 
 namespace SourceCheckApp
 open LeanNative LeanNative.Native Lean SourceCheck
@@ -17,11 +17,14 @@ structure Model where
   snapshot : Option Snapshot := none
   snapshotPath : String := ""
   projectPathInput : String := ""
-  /-- 0 = Overview, 1 = Explore, 2 = Axioms, 3 = CRAP -/
+  /-- 0 = Overview, 1 = Explore, 2 = Axioms, 3 = CRAP, 4 = Trust Points -/
   tab : Nat := 0
   search : String := ""
   /-- 0 = All, 1 = Theorems, 2 = Defs, 3 = Axioms, 4 = Sorries -/
   kindFilter : Nat := 0
+  /-- 0 = All, 1 = Extern, 2 = Unsafe, 3 = Implemented By, 4 = Declassify, 5 = Axiom -/
+  trustCategoryFilter : Nat := 0
+  showRuntimeTcb : Bool := false
   onlyOverThreshold : Bool := false
   /-- Stack of open declaration names for Back navigation (head is currently shown). -/
   history : List String := []
@@ -36,6 +39,8 @@ inductive Msg where
   | selectTab (t : Nat)
   | setSearch (s : String)
   | setKindFilter (k : Nat)
+  | setTrustCategory (c : Nat)
+  | setShowRuntimeTcb (b : Bool)
   | setOnlyOver (b : Bool)
   | setProjectPath (s : String)
   | setSnapshotPath (s : String)
@@ -50,8 +55,9 @@ inductive Cmd where
   | scanProject (dir : String)
   deriving ToJson
 
-def clampTab (t : Nat) : Nat := if t < 4 then t else 0
+def clampTab (t : Nat) : Nat := if t < 5 then t else 0
 def clampKind (k : Nat) : Nat := if k < 5 then k else 0
+def clampTrustCategory (c : Nat) : Nat := if c < 6 then c else 0
 
 def kindName : Nat → String
   | 1 => "theorem"
@@ -60,10 +66,20 @@ def kindName : Nat → String
   | 4 => "sorry"
   | _ => "all"
 
+def trustCategoryName : Nat → String
+  | 1 => "extern"
+  | 2 => "unsafe"
+  | 3 => "implemented_by"
+  | 4 => "declassify"
+  | 5 => "axiom"
+  | _ => "all"
+
 def update : Msg → Model → Model
   | .selectTab t, m => { m with tab := clampTab t }
   | .setSearch s, m => { m with search := s }
   | .setKindFilter k, m => { m with kindFilter := clampKind k }
+  | .setTrustCategory c, m => { m with trustCategoryFilter := clampTrustCategory c }
+  | .setShowRuntimeTcb b, m => { m with showRuntimeTcb := b }
   | .setOnlyOver b, m => { m with onlyOverThreshold := b }
   | .setProjectPath s, m => { m with projectPathInput := s }
   | .setSnapshotPath s, m => { m with snapshotPath := s }
@@ -128,6 +144,13 @@ private def declView (snap : Snapshot) (d : DeclInfo) : Html Msg :=
         (if d.axioms.isEmpty then "No axioms recorded."
          else "All axioms: " ++ ", ".intercalate d.axioms.toList)
         axiomRows ]
+  let declTps := snap.allTrustPoints.filter (fun tp => tp.name == d.name)
+  let trustSection :=
+    if declTps.isEmpty then []
+    else
+      [ .section s!"Trust Points ({declTps.size})" ""
+          (declTps.toList.map fun tp =>
+            .labeled s!"{tp.category} [{tp.scope}]" tp.detail) ]
   let depButtons :=
     if d.deps.isEmpty then [ .text "None inside this project." .caption ]
     else d.deps.toList.take 80 |>.map fun n => .button n .plain (some (.openDecl n))
@@ -142,6 +165,7 @@ private def declView (snap : Snapshot) (d : DeclInfo) : Html Msg :=
             , .labeled "Module" d.module
             , .text d.statement .body ] ++ docItems) ]
        ++ metricSection
+       ++ trustSection
        ++ axiomSection
        ++ [ .section s!"Dependencies ({d.deps.size})" "" depButtons
           , .section s!"Used by ({d.usedBy.size})" "" usedButtons ]) ]
@@ -165,6 +189,12 @@ private def overviewScreen (m : Model) : Html Msg :=
     let decls := (snap.index.map (·.declarations.size)).getD 0
     let sorries := (snap.index.map (·.sorries.size)).getD 0
     let nonStd := (snap.index.map (·.nonStandardAxiomDecls.size)).getD 0
+    let nonTcbTps := snap.nonTcbTrustPoints.size
+    let tcbTps := (snap.allTrustPoints.filter (·.scope == "runtime_tcb")).size
+    let trustText :=
+      if snap.index.isNone then "—"
+      else if nonTcbTps == 0 then s!"Clean (0 proj/dep · {tcbTps} TCB)"
+      else s!"{nonTcbTps} proj/dep · {tcbTps} TCB"
     let locText := snap.loc.map (fun l => s!"{l.totalCode} code ({l.totalFiles} files)") |>.getD "—"
     let covText := snap.cov.map (fun c => s!"branch {fmtPct c.branchCov} · line {fmtPct c.lineCov}") |>.getD "—"
     let topResults :=
@@ -188,6 +218,7 @@ private def overviewScreen (m : Model) : Html Msg :=
         ([ loaderSection
          , .section "Summary" s!"Toolchain: {snap.toolchain}"
              [ .labeled "Axiom Audit" badge
+             , .labeled "Trust Points" trustText
              , .labeled "Declarations" (toString decls)
              , .labeled "Sorries" (toString sorries)
              , .labeled "Non-standard axioms" (toString nonStd)
@@ -269,20 +300,81 @@ private def crapScreen (m : Model) : Html Msg :=
          ++ covCard
          ++ [ .section "Functions" "" rows ]) ]
 
+private def trustPointDetailView (tps : Array TrustPoint) (name : String) : Html Msg :=
+  let first := tps[0]!
+  let loc := if first.line > 0 then s!"{first.file}:{first.line}" else first.module
+  let catRows := tps.toList.map fun tp =>
+    .labeled s!"{tp.category} [{tp.scope}]" tp.detail
+  let viaRows :=
+    if first.via.isEmpty then [ .text "Direct project root." .caption ]
+    else first.via.toList.take 32 |>.map fun n => .button n .plain (some (.openDecl n))
+  .screen name (some .back)
+    [ .list
+      [ .section "Trust Point" loc
+          ([ .labeled "Module" first.module
+           , .labeled "Scope" first.scope ] ++ catRows)
+      , .section s!"Reachability Path ({first.via.size})" "" viaRows ] ]
+
+private def trustPointsScreen (m : Model) : Html Msg :=
+  match m.snapshot with
+  | none =>
+    .screen "Trust Points" none [ .empty "No snapshot loaded" "lock.shield" "Load a snapshot on Overview first." [] ]
+  | some snap =>
+    match snap.index with
+    | none =>
+      .screen "Trust Points" none [ .empty "No Lean index" "info.circle" "Run snapshot without --no-index." [] ]
+    | some _ =>
+      let allPts := snap.allTrustPoints
+      let projCounts := computeTrustPointCounts (allPts.filter (·.scope == "project"))
+      let depCounts := computeTrustPointCounts (allPts.filter (·.scope == "dependency"))
+      let tcbCounts := computeTrustPointCounts (allPts.filter (·.scope == "runtime_tcb"))
+      let activePts := if m.showRuntimeTcb then allPts else allPts.filter (·.scope != "runtime_tcb")
+      let activeCounts := computeTrustPointCounts activePts
+      let filtered := Cli.filterTrustPoints snap (trustCategoryName m.trustCategoryFilter) m.showRuntimeTcb m.search
+      let rows :=
+        if filtered.isEmpty then
+          [ .text (if m.showRuntimeTcb then "No matching trust points."
+                   else "No project or dependency trust points match. Toggle Runtime TCB to inspect Init/Std/Lean.") .caption ]
+        else filtered.toList.take 80 |>.map fun tp =>
+          let det := if tp.detail.isEmpty then "" else s!" — {tp.detail}"
+          .button s!"[{tp.category}] {tp.name} ({tp.scope}){det}" .plain (some (.openDecl tp.name))
+      let summaryBadge :=
+        if projCounts.total == 0 && depCounts.total == 0 then "CLEAN (0 project/dep)"
+        else s!"{projCounts.total} project · {depCounts.total} dependency"
+      .screen "Trust Points" none
+        [ .list
+          [ .section "Inventory Summary"
+              s!"Runtime TCB (Init/Std/Lean): {tcbCounts.total} reachable"
+              [ .labeled "Status" summaryBadge
+              , .labeled "Extern" (toString activeCounts.externCount)
+              , .labeled "Unsafe" (toString activeCounts.unsafeCount)
+              , .labeled "Implemented By" (toString activeCounts.implementedByCount)
+              , .labeled "Declassify%" (toString activeCounts.declassifyCount)
+              , .labeled "Non-std Axioms" (toString activeCounts.axiomCount) ]
+          , .section "Filter" s!"Showing {min filtered.size 80} of {filtered.size}"
+              [ .input .plain "Search" "Name, module, or detail" m.search Msg.setSearch none
+              , .picker "Category" ["All", "Extern", "Unsafe", "Impl By", "Declassify", "Axiom"] m.trustCategoryFilter Msg.setTrustCategory
+              , .toggle "Include Runtime TCB (Init/Std/Lean)" m.showRuntimeTcb Msg.setShowRuntimeTcb ]
+          , .section s!"Trust Points ({filtered.size})" "" rows ] ]
+
 def view (m : Model) : Html Msg :=
   match m.history, m.snapshot with
   | name :: _, some snap =>
     match findDecl snap name with
     | some d => declView snap d
     | none =>
-      .screen name (some .back)
-        [ .list [ .section "Not in Lean index" "" [ .text s!"No Lean declaration named {name} was found in the snapshot." .body ] ] ]
+      let matchingTps := snap.allTrustPoints.filter (·.name == name)
+      if !matchingTps.isEmpty then
+        trustPointDetailView matchingTps name
+      else
+        .screen name (some .back)
+          [ .list [ .section "Not in Lean index" "" [ .text s!"No Lean declaration named {name} was found in the snapshot." .body ] ] ]
   | _, _ =>
     .tabs
-      ["Overview", "Explore", "Axioms", "CRAP"]
-      ["gauge", "doc.text.magnifyingglass", "exclamationmark.shield", "chart.bar"]
+      ["Overview", "Explore", "Axioms", "CRAP", "Trust"]
+      ["gauge", "doc.text.magnifyingglass", "exclamationmark.shield", "chart.bar", "lock.shield"]
       m.tab Msg.selectTab
-      [ overviewScreen m, exploreScreen m, axiomsScreen m, crapScreen m ]
+      [ overviewScreen m, exploreScreen m, axiomsScreen m, crapScreen m, trustPointsScreen m ]
 
 private def defaultCachePath : IO String := do
   if let some env := ← IO.getEnv "LEAN_SOURCECHECK_SNAPSHOT" then
