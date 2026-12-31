@@ -1,7 +1,7 @@
 name = "sourcecheck"
 version = "0.1.0"
 defaultTargets = ["SourceCheck", "sourcecheck"]
-testDriver = "sourcecheck-test"
+testDriver = "«sourcecheck-test»"
 
 [[lean_lib]]
 name = "SourceCheck"

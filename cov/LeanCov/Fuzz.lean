@@ -1,8 +1,12 @@
+import Init.Data.ByteSpan
 import LeanCov.Runtime
 
 /-! # Deterministic coverage-guided mutation fuzzer (`LeanCov.Fuzz`)
 
-Seed-driven byte mutator with:
+Seed-driven byte mutator & zero-copy structured `ChoiceSource` decoder with:
+- zero-allocation `ChoiceSource` primitives (`u8`, `coin`, `u16`, `u32`, `u64`, `between`, `pick`,
+  `span`) over borrowed `(@& ByteArray)` + `USize` / `Init.Data.ByteSpan`, unboxed in registers by
+  `compiler.unboxScalars` (`0` `lean_alloc_ctor`);
 - in-process AFL-bucket coverage feedback (`LeanCov.fuzzReset` / `fuzzCheckNew`) promoting
   interesting mutants into a bounded dynamic corpus (disable with `--no-guided`);
 - automatic delta-debugging crash minimization before reporting/saving findings (`--no-minimize`);
@@ -15,17 +19,115 @@ namespace LeanCov.Fuzz
 
 abbrev Rng := IO.Ref UInt64
 
-/-- SplitMix64 deterministic PRNG step. -/
-def next (rng : Rng) : IO UInt64 := do
-  let state := (← rng.get) + 0x9E3779B97F4A7C15
-  rng.set state
+/-- Pure SplitMix64 deterministic PRNG step returning unboxed `(val, nextState)`. -/
+@[inline] def stepState (prev : UInt64) : UInt64 × UInt64 :=
+  let state := prev + 0x9E3779B97F4A7C15
   let a := (state ^^^ (state >>> 30)) * 0xBF58476D1CE4E5B9
   let b := (a ^^^ (a >>> 27)) * 0x94D049BB133111EB
-  return b ^^^ (b >>> 31)
+  (b ^^^ (b >>> 31), state)
+
+/-- SplitMix64 deterministic PRNG step. -/
+@[inline] def next (rng : Rng) : IO UInt64 := do
+  let (v, state) := stepState (← rng.get)
+  rng.set state
+  return v
+
+/-- Unboxed `UInt64` bounded random index (`0` `Nat` conversions). -/
+@[inline] def indexU64 (rng : Rng) (upperBound : UInt64) : IO UInt64 := do
+  if upperBound == 0 then return 0
+  return (← next rng) % upperBound
+
+/-- Unboxed `USize` bounded random index (`0` `Nat` conversions). -/
+@[inline] def indexUSize (rng : Rng) (upperBound : USize) : IO USize := do
+  if upperBound == 0 then return 0
+  return (← next rng).toUSize % upperBound
 
 def index (rng : Rng) (upperBound : Nat) : IO Nat := do
   if upperBound == 0 then return 0
+  if upperBound ≤ UInt64.size - 1 then
+    return (← indexU64 rng upperBound.toUInt64).toNat
   return (← next rng).toNat % upperBound
+
+/-! ## Zero-Allocation Choice Stream Decoder (`(@& ByteArray, USize) → T × USize`) -/
+
+namespace ChoiceSource
+
+@[inline] def remaining (b : @& ByteArray) (pos : USize) : USize :=
+  let sz := b.usize
+  if pos < sz then sz - pos else 0
+
+@[inline] def more (b : @& ByteArray) (pos : USize) : Bool :=
+  pos < b.usize
+
+/-- Reads one `UInt8` from borrowed `b` at `pos`, advancing `pos` in bounds (`0` heap allocs). -/
+def u8 (b : @& ByteArray) (pos : USize) : UInt8 × USize :=
+  let sz := b.usize
+  if h : pos < sz then
+    let v := b.uget pos (Nat.lt_of_lt_of_le (USize.lt_iff_toNat_lt.mp h) (ByteSpan.usize_toNat_le_size b))
+    (v, pos + 1)
+  else
+    (0, pos)
+
+/-- Reads one boolean bit from borrowed `b` at `pos` (`0` heap allocs). -/
+def coin (b : @& ByteArray) (pos : USize) : Bool × USize :=
+  let (v, pos') := u8 b pos
+  ((v &&& 1) == 1, pos')
+
+/-- Reads a little-endian `UInt16` from borrowed `b` at `pos` (`0` heap allocs). -/
+def u16 (b : @& ByteArray) (pos : USize) : UInt16 × USize :=
+  let whole := ByteSpan.whole b
+  match ByteSpan.readU16LEAt? b whole pos with
+  | some (v, pos') => (v, pos')
+  | none =>
+    let (b0, p1) := u8 b pos
+    let (b1, p2) := u8 b p1
+    (b0.toUInt16 ||| (b1.toUInt16 <<< 8), p2)
+
+/-- Reads a little-endian `UInt32` from borrowed `b` at `pos` (`0` heap allocs). -/
+def u32 (b : @& ByteArray) (pos : USize) : UInt32 × USize :=
+  let whole := ByteSpan.whole b
+  match ByteSpan.readU32LEAt? b whole pos with
+  | some (v, pos') => (v, pos')
+  | none =>
+    let (lo, p1) := u16 b pos
+    let (hi, p2) := u16 b p1
+    (lo.toUInt32 ||| (hi.toUInt32 <<< 16), p2)
+
+/-- Reads a little-endian `UInt64` from borrowed `b` at `pos` (`0` heap allocs in 2 registers). -/
+def u64 (b : @& ByteArray) (pos : USize) : UInt64 × USize :=
+  let whole := ByteSpan.whole b
+  match ByteSpan.readU64LEAt? b whole pos with
+  | some (v, pos') => (v, pos')
+  | none =>
+    let (lo, p1) := u32 b pos
+    let (hi, p2) := u32 b p1
+    (lo.toUInt64 ||| (hi.toUInt64 <<< 32), p2)
+
+/-- Picks a `UInt64` in `[lo, hi]` inclusive from borrowed `b` at `pos` (`0` heap allocs). -/
+def between (b : @& ByteArray) (pos : USize) (lo hi : UInt64) : UInt64 × USize :=
+  if hi ≤ lo then (lo, pos)
+  else
+    let (v, pos') := u32 b pos
+    let span := hi - lo
+    let step := if span == UInt64.ofNat (UInt64.size - 1) then v.toUInt64 else v.toUInt64 % (span + 1)
+    (lo + step, pos')
+
+/-- Picks a `USize` index in `[0, n)` from borrowed `b` at `pos` (`0` heap allocs). -/
+def pick (b : @& ByteArray) (pos : USize) (n : USize) : USize × USize :=
+  if n == 0 then (0, pos)
+  else
+    let (v, pos') := u16 b pos
+    (v.toUSize % n, pos')
+
+/-- Takes a zero-copy `ByteSpan` of length in `[0, maxLen]` from borrowed `b` at `pos` (`0` heap allocs). -/
+def span (b : @& ByteArray) (pos maxLen : USize) : ByteSpan × USize :=
+  let (req, p1) := between b pos 0 maxLen.toUInt64
+  let rem := remaining b p1
+  let reqU := req.toUSize
+  let len := if reqU < rem then reqU else rem
+  ({ off := p1, len := len }, p1 + len)
+
+end ChoiceSource
 
 /-- Assert an invariant inside a fuzz target; throws on violation. -/
 def require (condition : Bool) (message : String) : IO Unit :=

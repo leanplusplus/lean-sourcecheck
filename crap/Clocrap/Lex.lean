@@ -48,6 +48,21 @@ def symbols : Array ByteArray := #[
   "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=",
   "&=", "|=", "^=", "<<", "..", "**"].map String.toUTF8
 
+private def dblQuoteBytes : ByteArray := "\"".toUTF8
+private def sglQuoteBytes : ByteArray := "'".toUTF8
+private def backtickBytes : ByteArray := "`".toUTF8
+private def dollarLBraceBytes : ByteArray := "${".toUTF8
+private def lBraceBytes : ByteArray := "{".toUTF8
+private def hashCommentBytes : ByteArray := "#".toUTF8
+private def slashSlashBytes : ByteArray := "//".toUTF8
+private def qDotBytes : ByteArray := "?.".toUTF8
+private def cDefineBytes : ByteArray := "define".toUTF8
+private def cIncludeBytes : ByteArray := "include".toUTF8
+private def cImportBytes : ByteArray := "import".toUTF8
+private def cPragmaBytes : ByteArray := "pragma".toUTF8
+private def cErrorBytes : ByteArray := "error".toUTF8
+private def cWarningBytes : ByteArray := "warning".toUTF8
+
 /-- How a string ends, and what may interrupt it. -/
 structure StrKind where
   close : ByteArray
@@ -79,7 +94,7 @@ def exprKeywords : Array String := #[
   "instanceof", "yield", "await", "default", "extends"]
 
 structure State where
-  i : Nat := 0
+  i : USize := 0
   out : Array Tok := #[]
   stack : Array Frame := #[]
   /-- Open JSX elements: each `true` while its children are being read. -/
@@ -88,7 +103,7 @@ structure State where
 def isIdByte (b : UInt8) : Bool := isWord b || b ≥ 0x80 || b == 36
 
 /-- Whether the last token ends an expression, so a `/` divides and a `<` compares. -/
-def afterOperand (out : Array Tok) : Bool :=
+def afterOperand (out : @& Array Tok) : Bool :=
   match out.back? with
   | none => false
   | some t => match t.kind with
@@ -98,111 +113,124 @@ def afterOperand (out : Array Tok) : Bool :=
 
 /-- The index just past a JavaScript regular expression starting at the `/` at `i`, or `none` when
 it does not close on its line. -/
-def regexEnd (s : ByteArray) (i : Nat) : Option Nat := Id.run do
-  let mut k := i + 1
+def regexEnd (s : @& ByteArray) (i : USize) : Option USize := Id.run do
+  let sz := s.usize
+  let mut k : USize := i + 1
   let mut inClass := false
-  while k < s.size do
-    let b := byteAt s k
+  while k < sz do
+    let b := byteAtU s k
     if b == 10 then return none
     if b == 92 then k := k + 2; continue
     if b == 91 then inClass := true
     else if b == 93 then inClass := false
     else if b == 47 && !inClass then
       k := k + 1
-      while k < s.size && isWord (byteAt s k) do k := k + 1
+      while k < sz && isWord (byteAtU s k) do k := k + 1
       return some k
     k := k + 1
   return none
 
 /-- Reads a string body from `i`. Returns where it stopped and whether it stopped at code (the
 interpolation opener has been consumed) rather than at the closing quote. -/
-def stringBody (s : ByteArray) (k : StrKind) (i : Nat) : Nat × Bool := Id.run do
-  let mut j := i
-  while j < s.size do
-    if !k.interp.isEmpty && hasAt s j k.interp then
-      if k.doubledBrace && hasAt s (j + 1) k.interp then
+def stringBody (s : @& ByteArray) (k : @& StrKind) (i : USize) : USize × Bool := Id.run do
+  let sz := s.usize
+  let mut j : USize := i
+  while j < sz do
+    if !k.interp.isEmpty && hasAtU s j k.interp then
+      if k.doubledBrace && hasAtU s (j + 1) k.interp then
         j := j + 2
         continue
-      return (j + k.interp.size, true)
-    if k.doubledBrace && byteAt s j == 125 && byteAt s (j + 1) == 125 then
+      return (j + k.interp.usize, true)
+    if k.doubledBrace && byteAtU s j == 125 && byteAtU s (j + 1) == 125 then
       j := j + 2
       continue
-    if k.escapes && byteAt s j == 92 then
-      let n := byteAt s (j + 1)
+    if k.escapes && byteAtU s j == 92 then
+      let n := byteAtU s (j + 1)
       j := if k.raw && n != 92 && n != 34 && n != 39 then j + 1 else j + 2
       continue
-    if hasAt s j k.close then return (j + k.close.size, false)
-    if !k.multiline && byteAt s j == 10 then return (j, false)
+    if hasAtU s j k.close then return (j + k.close.usize, false)
+    if !k.multiline && byteAtU s j == 10 then return (j, false)
     j := j + 1
-  return (s.size, false)
+  return (sz, false)
 
 /-- The string that starts at `i`, if one does: its kind and the length of its opener. -/
-def stringAt (fam : Family) (s : ByteArray) (i : Nat) (prevWord : Bool) : Option (StrKind × Nat) :=
+def stringAt (fam : Family) (s : @& ByteArray) (i : USize) (prevWord : Bool) : Option (StrKind × USize) :=
   Id.run do
-  let b := byteAt s i
+  let b := byteAtU s i
   match fam with
   | .rust =>
     -- `r"…"`, `r#"…"#`, `br"…"`, `b"…"`, `c"…"`; a name ending in r before a quote is not one.
     if prevWord then return none
-    let mut j := i
+    let mut j : USize := i
     if b == 98 || b == 99 then j := j + 1
-    if byteAt s j == 114 then
-      let mut h := 0
-      while byteAt s (j + 1 + h) == 35 do h := h + 1
-      if byteAt s (j + 1 + h) == 34 then
-        let close := ByteArray.mk (#[34] ++ Array.replicate h 35)
+    if byteAtU s j == 114 then
+      let mut h : USize := 0
+      while byteAtU s (j + 1 + h) == 35 do h := h + 1
+      if byteAtU s (j + 1 + h) == 34 then
+        let close := ByteArray.mk (#[34] ++ Array.replicate h.toNat 35)
         return some ({ close, escapes := false }, j + 2 + h - i)
       return none
-    if byteAt s j == 34 then return some ({ close := "\"".toUTF8 }, j + 1 - i)
+    if byteAtU s j == 34 then return some ({ close := dblQuoteBytes }, j + 1 - i)
     return none
   | .js =>
-    if b == 34 || b == 39 then
-      return some ({ close := ByteArray.mk #[b], multiline := false }, 1)
-    if b == 96 then return some ({ close := "`".toUTF8, interp := "${".toUTF8 }, 1)
+    if b == 34 then
+      return some ({ close := dblQuoteBytes, multiline := false }, 1)
+    if b == 39 then
+      return some ({ close := sglQuoteBytes, multiline := false }, 1)
+    if b == 96 then return some ({ close := backtickBytes, interp := dollarLBraceBytes }, 1)
     return none
   | .python =>
     if prevWord then return none
     -- Up to two prefix letters: r, b, u, f, t in either case.
-    let mut j := i
+    let mut j : USize := i
     let mut raw := false
     let mut f := false
-    for _ in [0:3] do
-      let c := byteAt s j
+    let mut step : USize := 0
+    while step < 3 do
+      let c := byteAtU s j
       if c == 34 || c == 39 then break
       let l := if 65 ≤ c && c ≤ 90 then c + 32 else c
       if l == 114 then raw := true
       else if l == 102 || l == 116 then f := true
       else if l != 98 && l != 117 then return none
       j := j + 1
-    let q := byteAt s j
+      step := step + 1
+    let q := byteAtU s j
     if q != 34 && q != 39 then return none
-    let triple := byteAt s (j + 1) == q && byteAt s (j + 2) == q
-    let close := if triple then ByteArray.mk #[q, q, q] else ByteArray.mk #[q]
+    let triple := byteAtU s (j + 1) == q && byteAtU s (j + 2) == q
+    let close :=
+      if triple then ByteArray.mk #[q, q, q]
+      else if q == 34 then dblQuoteBytes else sglQuoteBytes
     let kind : StrKind := {
       close
       raw
-      interp := if f then "{".toUTF8 else .empty
+      interp := if f then lBraceBytes else .empty
       doubledBrace := f
       multiline := triple }
-    return some (kind, j - i + close.size)
+    return some (kind, j - i + close.usize)
     -- A raw string still lets a backslash escape the quote, so `escapes` stays on for it.
   | .c =>
     -- `"…"`, `L"…"`, `u8"…"`, `@"…"`, `'c'`.
-    if b == 34 then return some ({ close := "\"".toUTF8, multiline := false }, 1)
-    if b == 39 then return some ({ close := "'".toUTF8, multiline := false }, 1)
-    if b == 64 && byteAt s (i + 1) == 34 then
-      return some ({ close := "\"".toUTF8, multiline := false }, 2)
+    if b == 34 then return some ({ close := dblQuoteBytes, multiline := false }, 1)
+    if b == 39 then return some ({ close := sglQuoteBytes, multiline := false }, 1)
+    if b == 64 && byteAtU s (i + 1) == 34 then
+      return some ({ close := dblQuoteBytes, multiline := false }, 2)
     return none
 
 /-- The index past a Rust character literal at `i`, or `none` for a lifetime such as `'a`. -/
-def rustChar (s : ByteArray) (i : Nat) : Option Nat :=
-  if byteAt s (i + 1) == 92 then Id.run do
-    for k in [i + 3:min s.size (i + 14)] do
-      if byteAt s k == 39 then return some (k + 1)
+def rustChar (s : @& ByteArray) (i : USize) : Option USize :=
+  let sz := s.usize
+  if byteAtU s (i + 1) == 92 then Id.run do
+    let lim := i + 14
+    let upto := if sz < lim then sz else lim
+    let mut k : USize := i + 3
+    while k < upto do
+      if byteAtU s k == 39 then return some (k + 1)
+      k := k + 1
     return none
   else
     let (_, len) := decodeAt s (i + 1)
-    if byteAt s (i + 1 + len) == 39 && byteAt s (i + 1) != 39 then some (i + 2 + len) else none
+    if byteAtU s (i + 1 + len) == 39 && byteAtU s (i + 1) != 39 then some (i + 2 + len) else none
 
 /-- Reads one JSX tag from the `<` at `i`, up to and including its `>`, and reports whether it
 opens an element whose children follow (`<a>`), closes one (`</a>`), or stands alone (`<a/>`).
@@ -211,51 +239,54 @@ inductive TagEnd where
   | opens | closes | selfClosing | attr
   deriving DecidableEq
 
-def jsxTag (s : ByteArray) (i : Nat) : Nat × TagEnd := Id.run do
-  let closing := byteAt s (i + 1) == 47
+def jsxTag (s : @& ByteArray) (i : USize) : USize × TagEnd := Id.run do
+  let sz := s.usize
+  let closing := byteAtU s (i + 1) == 47
   -- `</>` closes a fragment: its `/` is not a self-closing one.
-  let mut j := if closing then i + 2 else i + 1
-  while j < s.size do
-    let b := byteAt s j
+  let mut j : USize := if closing then i + 2 else i + 1
+  while j < sz do
+    let b := byteAtU s j
     if b == 34 || b == 39 then
       j := j + 1
-      while j < s.size && byteAt s j != b do j := j + 1
+      while j < sz && byteAtU s j != b do j := j + 1
       j := j + 1
       continue
     if b == 123 then return (j + 1, .attr)
-    if b == 47 && byteAt s (j + 1) == 62 then return (j + 2, .selfClosing)
+    if b == 47 && byteAtU s (j + 1) == 62 then return (j + 2, .selfClosing)
     if b == 62 then return (j + 1, if closing then .closes else .opens)
     j := j + 1
-  return (s.size, .selfClosing)
+  return (sz, .selfClosing)
 
 /-- Reads a tag's attributes after a `{…}` value, from `i`, to the tag's end. -/
-def jsxTagRest (s : ByteArray) (i : Nat) : Nat × TagEnd := jsxTag s (i - 1)
+def jsxTagRest (s : @& ByteArray) (i : USize) : USize × TagEnd := jsxTag s (i - 1)
 
 /-- Reads JSX children from `i` to the next `<` or `{`. -/
-def jsxText (s : ByteArray) (i : Nat) : Nat := Id.run do
-  let mut j := i
-  while j < s.size && byteAt s j != 60 && byteAt s j != 123 do j := j + 1
+def jsxText (s : @& ByteArray) (i : USize) : USize := Id.run do
+  let sz := s.usize
+  let mut j : USize := i
+  while j < sz && byteAtU s j != 60 && byteAtU s j != 123 do j := j + 1
   return j
 
-def push (st : State) (kind : Kind) (s : ByteArray) (start stop : Nat) (jsx := false) : State :=
-  let text := if kind == .str then "" else textOf s start stop
-  { st with out := st.out.push { kind, text, start, stop, jsx } }
+def push (st : State) (kind : Kind) (s : @& ByteArray) (start stop : USize) (jsx := false) : State :=
+  let text := if kind == .str then "" else textOfU s start stop
+  { st with out := st.out.push { kind, text, start := start.toNat, stop := stop.toNat, jsx } }
 
 /-- After a string or a part of one: the string either ended, or code begins inside it. -/
-def afterString (st : State) (k : StrKind) (s : ByteArray) (start : Nat) : State :=
+def afterString (st : State) (k : StrKind) (s : @& ByteArray) (start : USize) : State :=
   let (stop, code) := stringBody s k st.i
   let st := push { st with i := stop } .str s start stop
   if code then { st with stack := st.stack.push (.interp k) } else st
 
 /-- JSX children, from `st.i`, until a `{` (code) or a tag, or the end of the element that took
 the open elements above `base`. -/
-partial def jsxChildren (s : ByteArray) (st : State) (base : Nat) : State := Id.run do
+partial def jsxChildren (s : @& ByteArray) (st : State) (base : Nat) : State := Id.run do
+  let sz := s.usize
   let mut st := st
-  while st.i < s.size do
+  while st.i < sz do
     let j := jsxText s st.i
     st := { st with i := j }
-    if j ≥ s.size then return st
-    if byteAt s j == 123 then
+    if j ≥ sz then return st
+    if byteAtU s j == 123 then
       st := push { st with i := j + 1, stack := st.stack.push (.jsxExpr base) } .punct s j (j + 1) true
       return st
     -- A tag.
@@ -273,7 +304,7 @@ partial def jsxChildren (s : ByteArray) (st : State) (base : Nat) : State := Id.
   return st
 
 /-- After a tag's `>`: children for an element that opens, nothing for one that closes itself. -/
-partial def afterTag (s : ByteArray) (st : State) (how : TagEnd) (base : Nat) : State :=
+partial def afterTag (s : @& ByteArray) (st : State) (how : TagEnd) (base : Nat) : State :=
   match how with
   | .attr => push { st with stack := st.stack.push (.jsxAttr base) } .punct s (st.i - 1) st.i true
   | .opens => jsxChildren s st base
@@ -282,34 +313,35 @@ partial def afterTag (s : ByteArray) (st : State) (how : TagEnd) (base : Nat) : 
     if st.jsx ≤ base then push st .str s (st.i - 1) st.i true else jsxChildren s st base
 
 /-- The tokens of `s`. `jsx` reads JSX elements, as in `.js`, `.jsx` and `.tsx` files. -/
-partial def tokens (fam : Family) (s : ByteArray) (jsx : Bool := false) : Array Tok := Id.run do
+partial def tokens (fam : Family) (s : @& ByteArray) (jsx : Bool := false) : Array Tok := Id.run do
+  let sz := s.usize
   let mut st : State := {}
   let lineComment := match fam with
-    | .python => "#".toUTF8
-    | _ => "//".toUTF8
+    | .python => hashCommentBytes
+    | _ => slashSlashBytes
   let blockNests := fam == .rust
-  while st.i < s.size do
+  while st.i < sz do
     let i := st.i
-    let b := byteAt s i
-    if isWs b || (fam != .python && b == 92 && byteAt s (i + 1) == 10) then
+    let b := byteAtU s i
+    if isWs b || (fam != .python && b == 92 && byteAtU s (i + 1) == 10) then
       st := { st with i := i + 1 }
       continue
     if fam == .python && b == 92 then
       st := { st with i := i + 1 }
       continue
-    if hasAt s i lineComment then
-      let mut j := i
-      while j < s.size && byteAt s j != 10 do j := j + 1
+    if hasAtU s i lineComment then
+      let mut j : USize := i
+      while j < sz && byteAtU s j != 10 do j := j + 1
       st := { st with i := j }
       continue
-    if fam != .python && b == 47 && byteAt s (i + 1) == 42 then
-      let mut j := i + 2
-      let mut depth := 1
-      while j < s.size && depth > 0 do
-        if byteAt s j == 42 && byteAt s (j + 1) == 47 then
+    if fam != .python && b == 47 && byteAtU s (i + 1) == 42 then
+      let mut j : USize := i + 2
+      let mut depth : USize := 1
+      while j < sz && depth > 0 do
+        if byteAtU s j == 42 && byteAtU s (j + 1) == 47 then
           depth := depth - 1
           j := j + 2
-        else if blockNests && byteAt s j == 47 && byteAt s (j + 1) == 42 then
+        else if blockNests && byteAtU s j == 47 && byteAtU s (j + 1) == 42 then
           depth := depth + 1
           j := j + 2
         else j := j + 1
@@ -317,17 +349,17 @@ partial def tokens (fam : Family) (s : ByteArray) (jsx : Bool := false) : Array 
       continue
     -- C: a `#define` and its continuation lines are text, not code.
     if fam == .c && b == 35 then
-      let mut j := i + 1
-      while byteAt s j == 32 || byteAt s j == 9 do j := j + 1
-      if hasAt s j "define".toUTF8 || hasAt s j "include".toUTF8 || hasAt s j "import".toUTF8 ||
-          hasAt s j "pragma".toUTF8 || hasAt s j "error".toUTF8 || hasAt s j "warning".toUTF8 then
-        while j < s.size && byteAt s j != 10 do
-          if byteAt s j == 92 && byteAt s (j + 1) == 10 then j := j + 2
-          else if byteAt s j == 13 && byteAt s (j + 1) == 10 && j > 0 && byteAt s (j - 1) == 92 then j := j + 2
+      let mut j : USize := i + 1
+      while byteAtU s j == 32 || byteAtU s j == 9 do j := j + 1
+      if hasAtU s j cDefineBytes || hasAtU s j cIncludeBytes || hasAtU s j cImportBytes ||
+          hasAtU s j cPragmaBytes || hasAtU s j cErrorBytes || hasAtU s j cWarningBytes then
+        while j < sz && byteAtU s j != 10 do
+          if byteAtU s j == 92 && byteAtU s (j + 1) == 10 then j := j + 2
+          else if byteAtU s j == 13 && byteAtU s (j + 1) == 10 && j > 0 && byteAtU s (j - 1) == 92 then j := j + 2
           else j := j + 1
         st := { st with i := j }
         continue
-    let prevWord := i > 0 && isIdByte (byteAt s (i - 1))
+    let prevWord := i > 0 && isIdByte (byteAtU s (i - 1))
     if let some (k, len) := stringAt fam s i prevWord then
       st := afterString { st with i := i + len } k s i
       continue
@@ -338,22 +370,22 @@ partial def tokens (fam : Family) (s : ByteArray) (jsx : Bool := false) : Array 
         continue
       | none =>
         -- A lifetime: `'` and a name.
-        let mut j := i + 1
-        while j < s.size && isIdByte (byteAt s j) do j := j + 1
+        let mut j : USize := i + 1
+        while j < sz && isIdByte (byteAtU s j) do j := j + 1
         st := push { st with i := j } .ident s i j
         continue
     if isDigit b then
-      let mut j := i + 1
-      while j < s.size && (isIdByte (byteAt s j) ||
-          (byteAt s j == 46 && isDigit (byteAt s (j + 1)))) do j := j + 1
+      let mut j : USize := i + 1
+      while j < sz && (isIdByte (byteAtU s j) ||
+          (byteAtU s j == 46 && isDigit (byteAtU s (j + 1)))) do j := j + 1
       st := push { st with i := j } .num s i j
       continue
-    if isIdByte b || (fam == .js && b == 35 && isIdByte (byteAt s (i + 1))) ||
-        (fam == .c && b == 64 && isAlpha (byteAt s (i + 1))) then
-      let mut j := i + 1
+    if isIdByte b || (fam == .js && b == 35 && isIdByte (byteAtU s (i + 1))) ||
+        (fam == .c && b == 64 && isAlpha (byteAtU s (i + 1))) then
+      let mut j : USize := i + 1
       -- Rust's raw names: `r#match`.
-      if fam == .rust && b == 114 && byteAt s j == 35 && isIdByte (byteAt s (j + 1)) then j := j + 1
-      while j < s.size && isIdByte (byteAt s j) do j := j + 1
+      if fam == .rust && b == 114 && byteAtU s j == 35 && isIdByte (byteAtU s (j + 1)) then j := j + 1
+      while j < sz && isIdByte (byteAtU s j) do j := j + 1
       st := push { st with i := j } .ident s i j
       continue
     -- Closing brackets: a string's code part may end here.
@@ -382,13 +414,13 @@ partial def tokens (fam : Family) (s : ByteArray) (jsx : Bool := false) : Array 
     -- Python's f-string code ends at a format spec too.
     if fam == .python && (b == 58 || b == 33) then
       if let some (.interp k) := st.stack.back? then
-        if b == 58 || byteAt s (i + 1) != 61 then
+        if b == 58 || byteAtU s (i + 1) != 61 then
           -- Skip the spec up to the closing brace, which ends the code part.
-          let mut j := i + 1
-          let mut depth := 0
-          while j < s.size && !(byteAt s j == 125 && depth == 0) do
-            if byteAt s j == 123 then depth := depth + 1
-            else if byteAt s j == 125 then depth := depth - 1
+          let mut j : USize := i + 1
+          let mut depth : USize := 0
+          while j < sz && !(byteAtU s j == 125 && depth == 0) do
+            if byteAtU s j == 123 then depth := depth + 1
+            else if byteAtU s j == 125 then depth := depth - 1
             j := j + 1
           st := { st with stack := st.stack.pop, i := j + 1 }
           st := afterString st k s i
@@ -398,39 +430,42 @@ partial def tokens (fam : Family) (s : ByteArray) (jsx : Bool := false) : Array 
         st := push { st with i := stop } .str s i stop
         continue
     if fam == .js && jsx && b == 60 && !afterOperand st.out &&
-        (isAlpha (byteAt s (i + 1)) || byteAt s (i + 1) == 62) then
+        (isAlpha (byteAtU s (i + 1)) || byteAtU s (i + 1) == 62) then
       let (stop, how) := jsxTag s i
       -- The element's first and last characters stand for it in the tokens, so it has an extent
       -- and a statement does not end inside it.
       st := push st .str s i (i + 1) true
       st := afterTag s { st with i := stop, jsx := st.jsx + 1 } how st.jsx
       continue
-    let len := match symbols.find? (hasAt s i ·) with
+    let len : USize := match symbols.find? (hasAtU s i ·) with
       | some sym =>
         -- `a?.5:1` is a ternary.
-        if sym == "?.".toUTF8 && isDigit (byteAt s (i + 2)) then 1 else sym.size
+        if sym == qDotBytes && isDigit (byteAtU s (i + 2)) then 1 else sym.usize
       | none => (decodeAt s i).2
     st := push { st with i := i + len } .punct s i (i + len)
   -- Lines and columns, from the byte offsets.
-  let starts := (lineRanges s).map (·.1)
-  let lineOf (offset : Nat) : Nat := Id.run do
-    let mut lo := 0
-    let mut hi := starts.size
+  let starts := (lineRangesU s).map (·.1)
+  let lineOf (offset : USize) : Nat := Id.run do
+    let mut lo : USize := 0
+    let mut hi : USize := starts.usize
     while lo + 1 < hi do
-      let mid := (lo + hi) / 2
-      if starts[mid]! ≤ offset then lo := mid else hi := mid
-    return lo + 1
+      let mid : USize := lo + (hi - lo) / 2
+      if starts[mid.toNat]! ≤ offset then lo := mid else hi := mid
+    return (lo + 1).toNat
   let mut lastLine := 0
   let mut out := st.out
   for n in [0:out.size] do
     let t := out[n]!
-    let line := lineOf t.start
-    let endLine := lineOf (max t.start (t.stop - 1))
+    let tStart := t.start.toUSize
+    let tStop := t.stop.toUSize
+    let line := lineOf tStart
+    let endOff := if tStop > tStart then tStop - 1 else tStart
+    let endLine := lineOf endOff
     -- A token that follows a string spanning lines is not the first on its line.
     out := out.set! n { t with
       line := line
       endLine := endLine
-      column := t.start - starts[line - 1]!
+      column := t.start - starts[line - 1]!.toNat
       first := line != lastLine }
     lastLine := endLine
   return out

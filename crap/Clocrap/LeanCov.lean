@@ -85,14 +85,18 @@ def isSplitter (name : String) : Bool :=
 adds a component: `_` and a name (`_go`, `_spec__0`), or a component that itself starts with `_`
 (`___lam__0`). A key followed by `__x` is another declaration whose last component goes on with an
 underscore, as `Foo.bar_x` is `Foo_bar__x`. Of several keys that fit, the longest wins. -/
-def lookup {α} (keys : Std.HashMap String α) (candidate : String) : Option α := Id.run do
-  let cs := candidate.toList.toArray
-  let mut p := cs.size
+def lookup {α} (keys : @& Std.HashMap String α) (candidate : String) : Option α := Id.run do
+  let bs := candidate.toUTF8
+  let n := bs.usize
+  let mut p : USize := n
   while p > 0 do
-    let fits := p == cs.size ||
-      (cs[p]! == '_' && (cs[p + 1]? != some '_' || cs[p + 2]? == some '_'))
+    let fits :=
+      p == n ||
+      (byteAtU bs p == 95 &&
+        (p + 1 ≥ n || byteAtU bs (p + 1) != 95 || (p + 2 < n && byteAtU bs (p + 2) == 95)))
     if fits then
-      if let some v := keys.get? (String.ofList (cs.extract 0 p).toList) then return some v
+      let prefixStr := if p == n then candidate else textOfU bs 0 p
+      if let some v := keys.get? prefixStr then return some v
     p := p - 1
   return none
 
@@ -221,44 +225,56 @@ def declsOf {α} (name : String) (prefixes : Array String) (decl : String → Op
   | none => #[]
   | some rest => (chain rest).filterMap decl
 
-/-- Whether the line at `i` declares something rather than being part of a function's body. Bodies
-are indented or start with a label, a brace or a local variable. -/
-def declaration (source : ByteArray) (i : Nat) : Bool :=
-  hasAt source i "LEAN_EXPORT".toUTF8 || hasAt source i "static ".toUTF8 ||
-    hasAt source i "extern ".toUTF8
+private def cLeanExportBytes : ByteArray := "LEAN_EXPORT".toUTF8
+private def cStaticBytes : ByteArray := "static ".toUTF8
+private def cExternBytes : ByteArray := "extern ".toUTF8
+private def cStaticConstBytes : ByteArray := "static const ".toUTF8
+
+/-- Whether the line at `i` (`USize`) declares something rather than being part of a function's
+body. Bodies are indented or start with a label, a brace or a local variable. -/
+@[inline] def declarationU (source : @& ByteArray) (i : USize) : Bool :=
+  hasAtU source i cLeanExportBytes || hasAtU source i cStaticBytes || hasAtU source i cExternBytes
+
+def declaration (source : @& ByteArray) (i : Nat) : Bool :=
+  declarationU source i.toUSize
 
 /-- The declarations with a name in `targets` that this C file's code mentions, added to `found`.
 `starts` is the file's functions by first line. Lines that declare a function are skipped, but a
 `static const` line can hold a closure over one, and belongs to the name it declares. A function's
 own parts are not mentions: `owners` says what a name is part of. Module initialisers assign every
 constant, and say nothing of who uses it. -/
-def mentions (source : ByteArray) (starts : Array (Nat × String))
-    (targets : Std.HashMap String (Nat × Nat)) (owners : String → Array (Nat × Nat))
+def mentions (source : @& ByteArray) (starts : @& Array (Nat × String))
+    (targets : @& Std.HashMap String (Nat × Nat)) (owners : String → Array (Nat × Nat))
     (found : Std.HashSet (Nat × Nat)) : Std.HashSet (Nat × Nat) := Id.run do
+  let sz := source.usize
+  let nStarts := starts.usize
   let mut found := found
-  let mut i := 0
-  let mut line := 1
-  let mut next := 0
+  let mut i : USize := 0
+  let mut line : Nat := 1
+  let mut next : USize := 0
   let mut current : Option String := none
   let isId (b : UInt8) : Bool :=
     (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
-  while i < source.size do
+  while i < sz do
     -- At the start of a line.
-    while next < starts.size && starts[next]!.1 < line do next := next + 1
-    let starting := next < starts.size && starts[next]!.1 == line
+    while next < nStarts && starts[next.toNat]!.1 < line do next := next + 1
+    let starting := next < nStarts && starts[next.toNat]!.1 == line
     if starting then
-      let name := localName starts[next]!.2
+      let name := localName starts[next.toNat]!.2
       current := if name.startsWith "initialize_" then none else some name
-    let closed := hasAt source i "static const ".toUTF8
-    let read := !starting && (closed || !declaration source i)
+    let closed := hasAtU source i cStaticConstBytes
+    let read := !starting && (closed || !declarationU source i)
     let mut owner := if closed then none else current
-    while i < source.size && source[i]! != 10 do
-      let b := source[i]!
-      if read && b == 108 && !isId source[i - 1]! &&
-          (source[i + 1]! == 95 || (source[i + 1]! == 112 && source[i + 2]! == 95)) then
-        let mut j := i
-        while j < source.size && isId source[j]! do j := j + 1
-        let word := String.fromUTF8! (source.extract i j)
+    while i < sz && byteAtU source i != 10 do
+      let b := byteAtU source i
+      let prevNotId := i == 0 || !isId (byteAtU source (i - 1))
+      let isLPfx :=
+        byteAtU source (i + 1) == 95 ||
+        (byteAtU source (i + 1) == 112 && byteAtU source (i + 2) == 95)
+      if read && b == 108 && prevNotId && isLPfx then
+        let mut j : USize := i
+        while j < sz && isId (byteAtU source j) do j := j + 1
+        let word := textOfU source i j
         i := j
         match owner, closed with
         | none, true => owner := some word

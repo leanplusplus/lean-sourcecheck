@@ -1,15 +1,22 @@
+import Init.Data.ByteSpan
 import Clocrap.Str
 /-!
 # Bytes
 
-Source files are read as bytes and scanned by index, so a file that is not UTF-8 still counts and
-nothing is copied while scanning. These are the small helpers every scanner shares.
+Source files are read as bytes and scanned by `USize` index over borrowed `(@& ByteArray)` spans,
+so a file that is not UTF-8 still counts and nothing is copied while scanning.
 -/
 
 namespace Clocrap
 
+/-- The byte at `USize` offset `i`, or `0` past the end (0 allocations, borrowed `ByteArray`). -/
+@[inline] def byteAtU (s : @& ByteArray) (i : USize) : UInt8 :=
+  if h : i < s.usize then
+    s.uget i (Nat.lt_of_lt_of_le (USize.lt_iff_toNat_lt.mp h) (ByteSpan.usize_toNat_le_size s))
+  else 0
+
 /-- The byte at `i`, or 0 past the end. -/
-@[inline] def byteAt (s : ByteArray) (i : Nat) : UInt8 :=
+@[inline] def byteAt (s : @& ByteArray) (i : Nat) : UInt8 :=
   if h : i < s.size then s[i] else 0
 
 /-- ASCII whitespace as Rust's `u8::is_ascii_whitespace` has it: space, tab, LF, FF and CR. -/
@@ -24,62 +31,136 @@ namespace Clocrap
 /-- A letter, digit or `_`. -/
 @[inline] def isWord (b : UInt8) : Bool := isAlnum b || b == 95
 
+/-- Whether `pat` occurs in borrowed `s` at `USize` byte offset `i` (0-alloc scalarized `while` loop). -/
+@[inline] def hasAtU (s : @& ByteArray) (i : USize) (pat : @& ByteArray) : Bool :=
+  let psz := pat.usize
+  let ssz := s.usize
+  if psz > ssz || i > ssz - psz then false
+  else
+    Id.run do
+      let mut k : USize := 0
+      let mut same : Bool := true
+      while k < psz && same do
+        if byteAtU s (i + k) == byteAtU pat k then
+          k := k + 1
+        else
+          same := false
+      return same
+
 /-- Whether `pat` occurs in `s` at byte `i`. -/
-def hasAt (s : ByteArray) (i : Nat) (pat : ByteArray) : Bool := Id.run do
-  if i + pat.size > s.size then return false
-  for k in [0:pat.size] do
-    if byteAt s (i + k) != byteAt pat k then return false
-  return true
+@[inline] def hasAt (s : @& ByteArray) (i : Nat) (pat : @& ByteArray) : Bool :=
+  if i + pat.size > s.size then false
+  else hasAtU s i.toUSize pat
+
+/-- Whether bytes `[start, stop)` (`USize`) are all whitespace (0-alloc scalarized `while` loop). -/
+@[inline] def allWsU (s : @& ByteArray) (start stop : USize) : Bool := Id.run do
+  let mut k : USize := start
+  let mut ok : Bool := true
+  while k < stop && ok do
+    if isWs (byteAtU s k) then
+      k := k + 1
+    else
+      ok := false
+  return ok
 
 /-- Whether bytes `start` to `stop` (exclusive) are all whitespace. -/
-def allWs (s : ByteArray) (start stop : Nat) : Bool := Id.run do
-  for k in [start:stop] do
-    if !isWs (byteAt s k) then return false
-  return true
+@[inline] def allWs (s : @& ByteArray) (start stop : Nat) : Bool :=
+  if stop ≤ start then true
+  else allWsU s start.toUSize stop.toUSize
+
+/-- The `[start, stop)` `USize` byte ranges of the lines of `s`, without their `\n`. -/
+def lineRangesU (s : @& ByteArray) : Array (USize × USize) := Id.run do
+  let mut out : Array (USize × USize) := #[]
+  let mut start : USize := 0
+  let n := s.usize
+  let mut k : USize := 0
+  while k < n do
+    if byteAtU s k == 10 then
+      out := out.push (start, k)
+      start := k + 1
+    k := k + 1
+  if start < n then out := out.push (start, n)
+  return out
 
 /-- The `[start, stop)` byte ranges of the lines of `s`, without their `\n`. A final line with no
 newline is a line; an empty file has none. -/
-def lineRanges (s : ByteArray) : Array (Nat × Nat) := Id.run do
-  let mut out := #[]
-  let mut start := 0
-  for k in [0:s.size] do
-    if s[k]! == 10 then
-      out := out.push (start, k)
+def lineRanges (s : @& ByteArray) : Array (Nat × Nat) := Id.run do
+  let mut out : Array (Nat × Nat) := #[]
+  let mut start : USize := 0
+  let n := s.usize
+  let mut k : USize := 0
+  while k < n do
+    if byteAtU s k == 10 then
+      out := out.push (start.toNat, k.toNat)
       start := k + 1
-  if start < s.size then out := out.push (start, s.size)
+    k := k + 1
+  if start < n then out := out.push (start.toNat, n.toNat)
   return out
 
-/-- The bytes `start` to `stop` as a string, replacing invalid UTF-8. -/
-def textOf (s : ByteArray) (start stop : Nat) : String :=
-  let b := s.extract start stop
-  match String.fromUTF8? b with
-  | some t => t
-  | none => String.ofList (b.toList.map fun c => if c < 128 then Char.ofNat c.toNat else '�')
+private def ascii1Strings : Array String :=
+  (Array.range 128).map fun c => String.singleton (Char.ofNat c)
 
-/-- The Unicode scalar starting at byte `i` and its length in bytes; a byte that does not start a
-valid sequence reads as U+FFFD of length 1. -/
-def decodeAt (s : ByteArray) (i : Nat) : UInt32 × Nat :=
-  let b0 := byteAt s i
-  if b0 < 0x80 then (b0.toUInt32, 1)
+/-- Decodes borrowed span `sp` in `s` via `ByteSpan.fromUTF8?`, replacing invalid UTF-8 bytes
+without an intermediate `s.extract` or `List` allocation. -/
+def textOfSpan (s : @& ByteArray) (sp : ByteSpan) : String :=
+  if sp.len == 0 then ""
+  else if sp.len == 1 then
+    let b := ByteSpan.getU8 s sp 0
+    if b < 128 then ascii1Strings[b.toNat]! else "\uFFFD"
   else
-    let cont (k : Nat) : Option UInt32 :=
-      let b := byteAt s (i + k)
-      if b &&& 0xC0 == 0x80 then some (b &&& 0x3F).toUInt32 else none
-    let bad : UInt32 × Nat := (0xFFFD, 1)
-    if b0 &&& 0xE0 == 0xC0 then
-      match cont 1 with
-      | some c1 => (((b0 &&& 0x1F).toUInt32 <<< 6) ||| c1, 2)
-      | none => bad
-    else if b0 &&& 0xF0 == 0xE0 then
-      match cont 1, cont 2 with
-      | some c1, some c2 => (((b0 &&& 0x0F).toUInt32 <<< 12) ||| (c1 <<< 6) ||| c2, 3)
-      | _, _ => bad
-    else if b0 &&& 0xF8 == 0xF0 then
-      match cont 1, cont 2, cont 3 with
-      | some c1, some c2, some c3 =>
-        (((b0 &&& 0x07).toUInt32 <<< 18) ||| (c1 <<< 12) ||| (c2 <<< 6) ||| c3, 4)
-      | _, _, _ => bad
-    else bad
+    match ByteSpan.fromUTF8? s sp with
+    | some t => t
+    | none =>
+      Id.run do
+        let mut out := ""
+        let mut k : USize := 0
+        while k < sp.len do
+          let c := ByteSpan.getU8 s sp k
+          out := out.push (if c < 128 then Char.ofNat c.toNat else '\uFFFD')
+          k := k + 1
+        return out
+
+/-- The bytes `[start, stop)` (`USize`) as a `String`, replacing invalid UTF-8 via `ByteSpan.fromUTF8?`. -/
+@[inline] def textOfU (s : @& ByteArray) (start stop : USize) : String :=
+  if stop ≤ start then ""
+  else textOfSpan s (ByteSpan.ofOffLen s start (stop - start))
+
+/-- The bytes `start` to `stop` as a string, replacing invalid UTF-8. -/
+@[inline] def textOf (s : @& ByteArray) (start stop : Nat) : String :=
+  if stop ≤ start then ""
+  else textOfU s start.toUSize stop.toUSize
+
+/-- The Unicode scalar starting at `USize` byte offset `i` and its length in bytes (`UInt32 × USize`,
+unboxed into 2 registers by `compiler.unboxScalars`); an invalid lead sequence reads as U+FFFD of
+length 1. -/
+def decodeAt (s : @& ByteArray) (i : USize) : UInt32 × USize :=
+  let b0 := byteAtU s i
+  if b0 < 0x80 then
+    (b0.toUInt32, 1)
+  else if b0 &&& 0xE0 == 0xC0 then
+    let b1 := byteAtU s (i + 1)
+    if b1 &&& 0xC0 == 0x80 then
+      (((b0 &&& 0x1F).toUInt32 <<< 6) ||| (b1 &&& 0x3F).toUInt32, 2)
+    else
+      (0xFFFD, 1)
+  else if b0 &&& 0xF0 == 0xE0 then
+    let b1 := byteAtU s (i + 1)
+    let b2 := byteAtU s (i + 2)
+    if (b1 &&& 0xC0 == 0x80) && (b2 &&& 0xC0 == 0x80) then
+      (((b0 &&& 0x0F).toUInt32 <<< 12) ||| ((b1 &&& 0x3F).toUInt32 <<< 6) ||| (b2 &&& 0x3F).toUInt32, 3)
+    else
+      (0xFFFD, 1)
+  else if b0 &&& 0xF8 == 0xF0 then
+    let b1 := byteAtU s (i + 1)
+    let b2 := byteAtU s (i + 2)
+    let b3 := byteAtU s (i + 3)
+    if (b1 &&& 0xC0 == 0x80) && (b2 &&& 0xC0 == 0x80) && (b3 &&& 0xC0 == 0x80) then
+      (((b0 &&& 0x07).toUInt32 <<< 18) ||| ((b1 &&& 0x3F).toUInt32 <<< 12) |||
+       ((b2 &&& 0x3F).toUInt32 <<< 6) ||| (b3 &&& 0x3F).toUInt32, 4)
+    else
+      (0xFFFD, 1)
+  else
+    (0xFFFD, 1)
 
 /-- A string whose order is path order as Rust's `PathBuf` has it: component by component, each
 compared as bytes, so `a/b` sorts before `a-b/c`. Sorting by the key splits each path once instead

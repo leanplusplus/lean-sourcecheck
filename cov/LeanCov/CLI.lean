@@ -1378,17 +1378,22 @@ private def runSuiteWorker (outDir rootDir : System.FilePath) (cfg : ProjectConf
         let pRel := (cfg.packages.find? (·.name == s.package)).map (·.pkg) |>.getD "."
         resolveFromRoot rootDir pRel
     let binPath := outDir / s.package / ".lake" / "build" / "bin" / s.target
-    let proc ← IO.Process.output {
-      cmd := binPath.toString
-      args := s.args
-      cwd := some pkgCwd
-      env := envVars
-    }
-    IO.FS.writeFile (logsDir / s!"{s.name}.log") (proc.stdout ++ proc.stderr)
+    let (exitCode, logText) ←
+      try
+        let proc ← IO.Process.output {
+          cmd := binPath.toString
+          args := s.args
+          cwd := some pkgCwd
+          env := envVars
+        }
+        pure (proc.exitCode, proc.stdout ++ proc.stderr)
+      catch e =>
+        pure ((127 : UInt32), s!"{e}\n")
+    IO.FS.writeFile (logsDir / s!"{s.name}.log") logText
     printMutex.atomically do
-      let mark := if proc.exitCode == 0 then "ok  " else "FAIL"
-      IO.println s!"  {mark} {s.name} (exit {proc.exitCode})"
-    out := out.push (s.name, proc.exitCode)
+      let mark := if exitCode == 0 then "ok  " else "FAIL"
+      IO.println s!"  {mark} {s.name} (exit {exitCode})"
+    out := out.push (s.name, exitCode)
   return out
 
 private def selectTestSuites (cfg : ProjectConfig) (opts : TestOpts) : Except String (Array SuiteConfig) := do

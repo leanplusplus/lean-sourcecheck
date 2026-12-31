@@ -85,32 +85,51 @@ def normalize (lines : Array (Nat × Nat)) : Array (Nat × Nat) := Id.run do
     | none => out := out.push (n, h)
   return out
 
-/-- The number in bytes `[lo, hi)` of `s`, with ASCII whitespace around it, as Rust's `trim` and
-`parse::<u64>` read it. -/
-def natIn (s : ByteArray) (lo hi : Nat) : Option Nat := Id.run do
-  let mut lo := lo
-  let mut hi := hi
-  while lo < hi && isWs (byteAt s lo) do lo := lo + 1
-  while hi > lo && isWs (byteAt s (hi - 1)) do hi := hi - 1
-  if lo < hi && byteAt s lo == 43 then lo := lo + 1
+private def lcovSfMark : ByteArray := "SF:".toUTF8
+private def lcovDaMark : ByteArray := "DA:".toUTF8
+private def lcovFnMark : ByteArray := "FN:".toUTF8
+private def lcovFndaMark : ByteArray := "FNDA:".toUTF8
+private def lcovEorMark : ByteArray := "end_of_record".toUTF8
+
+/-- The number in bytes `[lo, hi)` (`USize`) of `s`, with ASCII whitespace around it, as Rust's
+`trim` and `parse::<u64>` read it (`0` heap allocations for `UInt64` digits). -/
+def natInU (s : @& ByteArray) (lo hi : USize) : Option UInt64 := Id.run do
+  let mut lo : USize := lo
+  let mut hi : USize := hi
+  while lo < hi && isWs (byteAtU s lo) do lo := lo + 1
+  while hi > lo && isWs (byteAtU s (hi - 1)) do hi := hi - 1
+  if lo < hi && byteAtU s lo == 43 then lo := lo + 1
   if lo ≥ hi then return none
-  let mut n := 0
-  for k in [lo:hi] do
-    let b := byteAt s k
+  let mut n : UInt64 := 0
+  let mut k : USize := lo
+  while k < hi do
+    let b := byteAtU s k
     if !isDigit b then return none
-    n := n * 10 + (b - 48).toNat
+    n := n * 10 + (b - 48).toUInt64
+    k := k + 1
   return some n
 
-/-- The index of the first `,` in bytes `[lo, hi)` of `s`, or `hi`. -/
-def commaIn (s : ByteArray) (lo hi : Nat) : Nat := Id.run do
-  let mut k := lo
-  while k < hi && byteAt s k != 44 do k := k + 1
+def natIn (s : @& ByteArray) (lo hi : Nat) : Option Nat :=
+  (natInU s lo.toUSize hi.toUSize).map UInt64.toNat
+
+/-- The index of the first `,` in bytes `[lo, hi)` (`USize`) of `s`, or `hi`. -/
+@[inline] def commaInU (s : @& ByteArray) (lo hi : USize) : USize := Id.run do
+  let mut k : USize := lo
+  while k < hi && byteAtU s k != 44 do k := k + 1
   return k
+
+def commaIn (s : @& ByteArray) (lo hi : Nat) : Nat :=
+  (commaInU s lo.toUSize hi.toUSize).toNat
+
+@[inline] private def utf8Span! (s : @& ByteArray) (lo hi : USize) : String :=
+  if hi ≤ lo then ""
+  else (ByteSpan.fromUTF8? s (ByteSpan.ofOffLen s lo (hi - lo))).getD (textOfU s lo hi)
 
 /-- Parses the text of one lcov report. Each record's lines are gathered on their own and added to
 the totals when the record ends, so the maps of every file are not rebuilt per line. -/
 def parse (text : String) : IO Coverage := do
   let s := text.toUTF8
+  let sz := s.usize
   let mut c : Coverage := {}
   let mut current : Option String := none
   let mut lines : Array (Nat × Nat) := #[]
@@ -135,34 +154,35 @@ def parse (text : String) : IO Coverage := do
       c := { c with calls := c.calls.insert file (addCalls (c.calls.getD file {}) calls) }
     return c
   -- Rust's `lines()`: split on `\n`, drop one trailing `\r`, no empty last line.
-  let mut i := 0
-  while i < s.size do
-    let mut j := i
-    while j < s.size && byteAt s j != 10 do j := j + 1
-    let next := j + 1
-    if j > i && byteAt s (j - 1) == 13 then j := j - 1
-    if hasAt s i "SF:".toUTF8 && j ≥ i + 3 then
+  let mut i : USize := 0
+  while i < sz do
+    let mut j : USize := i
+    while j < sz && byteAtU s j != 10 do j := j + 1
+    let next : USize := j + 1
+    if j > i && byteAtU s (j - 1) == 13 then j := j - 1
+    if j ≥ i + 3 && hasAtU s i lcovSfMark then
       c := flush c current lines fns calls
       lines := #[]
       fns := {}
       calls := {}
-      current := some (← canonicalOrSame (String.fromUTF8! (s.extract (i + 3) j)))
-    else if hasAt s i "DA:".toUTF8 && j ≥ i + 3 then
+      current := some (← canonicalOrSame (utf8Span! s (i + 3) j))
+    else if j ≥ i + 3 && hasAtU s i lcovDaMark then
       if current.isSome then
-        let a := commaIn s (i + 3) j
-        let b := commaIn s (min j (a + 1)) j
+        let a := commaInU s (i + 3) j
+        let a1 := if a + 1 < j then a + 1 else j
+        let b := commaInU s a1 j
         if a < j then
-          if let (some number, some hits) := (natIn s (i + 3) a, natIn s (a + 1) b) then
-            lines := lines.push (number, hits)
-    else if hasAt s i "FN:".toUTF8 && j ≥ i + 3 then
+          if let (some number, some hits) := (natInU s (i + 3) a, natInU s (a + 1) b) then
+            lines := lines.push (number.toNat, hits.toNat)
+    else if j ≥ i + 3 && hasAtU s i lcovFnMark then
       if current.isSome then
-        if let some (number, name) := parseFn (String.fromUTF8! (s.extract (i + 3) j)) then
+        if let some (number, name) := parseFn (utf8Span! s (i + 3) j) then
           fns := fns.insert number name
-    else if hasAt s i "FNDA:".toUTF8 && j ≥ i + 5 then
+    else if j ≥ i + 5 && hasAtU s i lcovFndaMark then
       if current.isSome then
-        if let some (name, n) := parseFnda (String.fromUTF8! (s.extract (i + 5) j)) then
+        if let some (name, n) := parseFnda (utf8Span! s (i + 5) j) then
           calls := calls.insert name (calls.getD name 0 + n)
-    else if j == i + 13 && hasAt s i "end_of_record".toUTF8 then
+    else if j == i + 13 && hasAtU s i lcovEorMark then
       c := flush c current lines fns calls
       lines := #[]
       fns := {}
@@ -214,13 +234,13 @@ def resolve (c : Coverage) (path : String) : IO String := do
   canonicalOrSame path
 
 /-- The index of the first entry at or after `line`. -/
-def lowerBound (lines : Array (Nat × Nat)) (line : Nat) : Nat := Id.run do
-  let mut lo := 0
-  let mut hi := lines.size
+def lowerBound (lines : @& Array (Nat × Nat)) (line : Nat) : Nat := Id.run do
+  let mut lo : USize := 0
+  let mut hi : USize := lines.usize
   while lo < hi do
-    let mid := (lo + hi) / 2
-    if lines[mid]!.1 < line then lo := mid + 1 else hi := mid
-  return lo
+    let mid : USize := lo + (hi - lo) / 2
+    if lines[mid.toNat]!.1 < line then lo := mid + 1 else hi := mid
+  return lo.toNat
 
 /-- The instrumented lines in `start..=stop`, and how many of them ran. -/
 def hits (c : Coverage) (path : String) (start stop : Nat) : Nat × Nat := Id.run do
