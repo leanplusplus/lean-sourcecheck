@@ -69,103 +69,144 @@ def isIdRest (v : UInt32) : Bool :=
   (v < 128 && (isAlnum v.toUInt8 || v == 95 || v == 39 || v == 33 || v == 63)) ||
     isLetterLike v || isSubscript v
 
-/-- `«` and `»` as UTF-8. -/
+/-- `«` and `»` as UTF-8, plus comment delimiters pre-encoded once. -/
 def guilOpen : ByteArray := "«".toUTF8
 def guilClose : ByteArray := "»".toUTF8
+private def blockOpen : ByteArray := "/-".toUTF8
+private def blockClose : ByteArray := "-/".toUTF8
+private def lineCommentMark : ByteArray := "--".toUTF8
 
-/-- The lexer's position. -/
+/-- The lexer's position (4 scalar fields, 0 object pointers — auto-unboxed in registers by
+`compiler.unboxScalars` across `Pos`, `Option Pos`, and `Kind × Pos`). -/
 structure Pos where
-  i : Nat := 0
-  line : Nat := 1
-  lineStart : Nat := 0
+  i : USize := 0
+  line : UInt32 := 1
+  lineStart : USize := 0
   hasTok : Bool := false
+  deriving Inhabited
+
+@[inline] def Pos.withI (p : @& Pos) (newI : USize) : Pos :=
+  { i := newI, line := p.line, lineStart := p.lineStart, hasTok := p.hasTok }
 
 /-- Steps over one byte, keeping track of lines. -/
-@[inline] def bump (s : ByteArray) (p : Pos) : Pos :=
-  if byteAt s p.i == 10 then { i := p.i + 1, line := p.line + 1, lineStart := p.i + 1, hasTok := false }
-  else { p with i := p.i + 1 }
+@[inline] def bump (s : @& ByteArray) (p : @& Pos) : Pos :=
+  if byteAtU s p.i == 10 then { i := p.i + 1, line := p.line + 1, lineStart := p.i + 1, hasTok := false }
+  else p.withI (p.i + 1)
 
-partial def skipBlockComment (s : ByteArray) (p : Pos) : Pos :=
-  let rec go (p : Pos) (depth : Nat) : Pos :=
-    if p.i ≥ s.size then p
-    else if hasAt s p.i "/-".toUTF8 then go { p with i := p.i + 2 } (depth + 1)
-    else if hasAt s p.i "-/".toUTF8 then
-      let p := { p with i := p.i + 2 }
-      if depth ≤ 1 then p else go p (depth - 1)
-    else go (bump s p) depth
-  go p 0
+partial def skipBlockComment (s : @& ByteArray) (p : @& Pos) : Pos :=
+  let sz := s.usize
+  let rec go (i : USize) (line : UInt32) (lineStart : USize) (hasTok : Bool) (depth : UInt32) : Pos :=
+    if i ≥ sz then { i, line, lineStart, hasTok }
+    else if hasAtU s i blockOpen then go (i + 2) line lineStart hasTok (depth + 1)
+    else if hasAtU s i blockClose then
+      let i' := i + 2
+      if depth ≤ 1 then { i := i', line, lineStart, hasTok } else go i' line lineStart hasTok (depth - 1)
+    else if byteAtU s i == 10 then
+      go (i + 1) (line + 1) (i + 1) false depth
+    else
+      go (i + 1) line lineStart hasTok depth
+  go p.i p.line p.lineStart p.hasTok 0
 
 /-- Skips a string body up to and including its closing quote. In an interpolated string, `{…}`
 holds code, which may hold strings itself. -/
-partial def skipString (s : ByteArray) (p : Pos) (interpolated : Bool) : Pos :=
-  let rec go (p : Pos) (depth : Nat) : Pos :=
-    if p.i ≥ s.size then p
+partial def skipString (s : @& ByteArray) (p : @& Pos) (interpolated : Bool) : Pos :=
+  let sz := s.usize
+  let rec go (i : USize) (line : UInt32) (lineStart : USize) (hasTok : Bool) (depth : UInt32) : Pos :=
+    if i ≥ sz then { i, line, lineStart, hasTok }
     else
-      let b := byteAt s p.i
+      let b := byteAtU s i
       if b == 92 && depth == 0 then
-        let p := { p with i := p.i + 1 }
-        go (if p.i < s.size then bump s p else p) depth
-      else if b == 34 && depth == 0 then { p with i := p.i + 1 }
-      else if b == 34 then go (skipString s { p with i := p.i + 1 } false) depth
-      else if b == 123 && interpolated then go { p with i := p.i + 1 } (depth + 1)
-      else if b == 125 && interpolated && depth > 0 then go { p with i := p.i + 1 } (depth - 1)
-      else go (bump s p) depth
-  go p 0
+        let i1 := i + 1
+        if i1 < sz then
+          if byteAtU s i1 == 10 then go (i1 + 1) (line + 1) (i1 + 1) false depth
+          else go (i1 + 1) line lineStart hasTok depth
+        else { i := i1, line, lineStart, hasTok }
+      else if b == 34 && depth == 0 then { i := i + 1, line, lineStart, hasTok }
+      else if b == 34 then
+        let q := skipString s { i := i + 1, line, lineStart, hasTok } false
+        go q.i q.line q.lineStart q.hasTok depth
+      else if b == 123 && interpolated then go (i + 1) line lineStart hasTok (depth + 1)
+      else if b == 125 && interpolated && depth > 0 then go (i + 1) line lineStart hasTok (depth - 1)
+      else if b == 10 then go (i + 1) (line + 1) (i + 1) false depth
+      else go (i + 1) line lineStart hasTok depth
+  go p.i p.line p.lineStart p.hasTok 0
 
 /-- `r"…"` or `r#"…"#`, with any number of `#`. Returns `none`, consuming nothing, when the `r`
 starts a name instead. -/
-partial def skipRawString (s : ByteArray) (p : Pos) : Option Pos := Id.run do
-  let mut hashes := 0
-  while byteAt s (p.i + 1 + hashes) == 35 do hashes := hashes + 1
-  if p.i + 1 + hashes ≥ s.size || byteAt s (p.i + 1 + hashes) != 34 then return none
-  let close := ByteArray.mk (#[34] ++ Array.replicate hashes 35)
-  let mut q := { p with i := p.i + hashes + 2 }
-  while q.i < s.size do
-    if hasAt s q.i close then return some { q with i := q.i + close.size }
-    q := bump s q
-  return some q
+partial def skipRawString (s : @& ByteArray) (p : @& Pos) : Option Pos := Id.run do
+  let sz := s.usize
+  let mut hashes : USize := 0
+  while p.i + 1 + hashes < sz && byteAtU s (p.i + 1 + hashes) == 35 do hashes := hashes + 1
+  if p.i + 1 + hashes ≥ sz || byteAtU s (p.i + 1 + hashes) != 34 then return none
+  let mut qi : USize := p.i + hashes + 2
+  let mut qLine : UInt32 := p.line
+  let mut qLineStart : USize := p.lineStart
+  let mut qHasTok : Bool := p.hasTok
+  while qi < sz do
+    let b := byteAtU s qi
+    if b == 34 then
+      let mut m : USize := 0
+      while m < hashes && qi + 1 + m < sz && byteAtU s (qi + 1 + m) == 35 do
+        m := m + 1
+      if m == hashes then
+        return some { i := qi + 1 + hashes, line := qLine, lineStart := qLineStart, hasTok := qHasTok }
+    if b == 10 then
+      qi := qi + 1
+      qLine := qLine + 1
+      qLineStart := qi
+      qHasTok := false
+    else
+      qi := qi + 1
+  return some { i := qi, line := qLine, lineStart := qLineStart, hasTok := qHasTok }
 
 /-- `'a'`, `'\n'`, `'\x41'`, `'\u{1F600}'`. A prime that ends a name is part of the name, so it
 never gets here. -/
-def skipCharLiteral (s : ByteArray) (p : Pos) : Option Pos := Id.run do
-  if byteAt s (p.i + 1) == 92 && p.i + 1 < s.size then
-    let upto := min s.size (p.i + 14)
-    for k in [p.i + 3:upto] do
-      if byteAt s k == 39 then return some { p with i := k + 1 }
+def skipCharLiteral (s : @& ByteArray) (p : @& Pos) : Option Pos := Id.run do
+  let sz := s.usize
+  if p.i + 1 < sz && byteAtU s (p.i + 1) == 92 then
+    let lim := p.i + 14
+    let upto := if sz < lim then sz else lim
+    let mut k : USize := p.i + 3
+    while k < upto do
+      if byteAtU s k == 39 then return some (p.withI (k + 1))
+      k := k + 1
     return none
-  if p.i + 1 ≥ s.size then return none
+  if p.i + 1 ≥ sz then return none
   let (c, len) := decodeAt s (p.i + 1)
-  if c != 39 && c != 10 && byteAt s (p.i + 1 + len) == 39 && p.i + 1 + len < s.size then
-    return some { p with i := p.i + len + 2 }
+  if c != 39 && c != 10 && p.i + 1 + len < sz && byteAtU s (p.i + 1 + len) == 39 then
+    return some (p.withI (p.i + len + 2))
   return none
 
 /-- A name: components joined by dots, each plain or in `«»`. -/
-partial def skipIdent (s : ByteArray) (p : Pos) : Pos :=
-  let rec component (i : Nat) : Nat :=
-    if hasAt s i guilOpen then
-      let rec find (k : Nat) : Nat :=
-        if k ≥ s.size then s.size
-        else if hasAt s k guilClose then k + guilClose.size
+partial def skipIdent (s : @& ByteArray) (p : @& Pos) : Pos :=
+  let sz := s.usize
+  let gCloseLen := guilClose.usize
+  let rec component (i : USize) : USize :=
+    if hasAtU s i guilOpen then
+      let rec find (k : USize) : USize :=
+        if k ≥ sz then sz
+        else if hasAtU s k guilClose then k + gCloseLen
         else find (k + 1)
       find i
     else
-      let rec rest (k : Nat) : Nat :=
-        if k ≥ s.size then k
+      let rec rest (k : USize) : USize :=
+        if k ≥ sz then k
         else
           let (c, len) := decodeAt s k
           if isIdRest c then rest (k + len) else k
       rest i
-  let rec go (i : Nat) : Nat :=
+  let rec go (i : USize) : USize :=
     let j := component i
-    let continues := byteAt s j == 46 && j + 1 < s.size &&
-      (let (c, _) := decodeAt s (j + 1); isIdStart c || hasAt s (j + 1) guilOpen)
+    let continues := byteAtU s j == 46 && j + 1 < sz &&
+      (let (c, _) := decodeAt s (j + 1); isIdStart c || hasAtU s (j + 1) guilOpen)
     if continues then go (j + 1) else j
-  { p with i := go p.i }
+  p.withI (go p.i)
 
 /-- Reads one token starting at a non-blank, non-comment byte. -/
-def token (s : ByteArray) (p : Pos) : Kind × Pos :=
-  let b := byteAt s p.i
-  if b == 34 then (.literal, skipString s { p with i := p.i + 1 } false)
+def token (s : @& ByteArray) (p : @& Pos) : Kind × Pos :=
+  let sz := s.usize
+  let b := byteAtU s p.i
+  if b == 34 then (.literal, skipString s (p.withI (p.i + 1)) false)
   else match (if b == 114 then skipRawString s p else none) with
   | some q => (.literal, q)
   | none =>
@@ -174,64 +215,87 @@ def token (s : ByteArray) (p : Pos) : Kind × Pos :=
   | none =>
   if isDigit b then
     let num := Id.run do
-      let mut k := p.i
-      while k < s.size && (let c := byteAt s k
-          isAlnum c || c == 95 || (c == 46 && k + 1 < s.size && isDigit (byteAt s (k + 1)))) do
+      let mut k : USize := p.i
+      while k < sz && (let c := byteAtU s k
+          isAlnum c || c == 95 || (c == 46 && k + 1 < sz && isDigit (byteAtU s (k + 1)))) do
         k := k + 1
       return k
-    (.literal, { p with i := num })
+    (.literal, p.withI num)
   else
     let (c, len) := decodeAt s p.i
-    if isIdStart c || hasAt s p.i guilOpen then
+    if isIdStart c || hasAtU s p.i guilOpen then
       let q := skipIdent s p
       -- `s!"…{x}…"`, `m!"…"`, `f!"…"`: an interpolated string.
-      if byteAt s (q.i - 1) == 33 && byteAt s q.i == 34 && q.i < s.size then
-        (.literal, skipString s { q with i := q.i + 1 } true)
+      if q.i > 0 && byteAtU s (q.i - 1) == 33 && q.i < sz && byteAtU s q.i == 34 then
+        (.literal, skipString s (q.withI (q.i + 1)) true)
       else (.ident, q)
     else
-      match symbols.find? (hasAt s p.i ·) with
-      | some sym => (.symbol, { p with i := p.i + sym.size })
-      | none => (.symbol, { p with i := p.i + len })
+      let symLen := Id.run do
+        let mut idx : USize := 0
+        let nSyms := symbols.usize
+        while idx < nSyms do
+          let sym := symbols[idx.toNat]!
+          if hasAtU s p.i sym then return sym.usize
+          idx := idx + 1
+        return len
+      (.symbol, p.withI (p.i + symLen))
 
-/-- Every token of a UTF-8 Lean source. -/
-partial def tokens (s : ByteArray) : Array Token := Id.run do
+/-- Every token of a UTF-8 Lean source (`0` per-byte `Pos` heap allocations via scalarized `USize`
+/ `UInt32` cursor fields). -/
+partial def tokens (s : @& ByteArray) : Array Token := Id.run do
+  let sz := s.usize
   let mut out := #[]
-  let mut p : Pos := {}
-  while p.i < s.size do
-    let b := byteAt s p.i
+  let mut pi : USize := 0
+  let mut pLine : UInt32 := 1
+  let mut pLineStart : USize := 0
+  let mut pHasTok : Bool := false
+  while pi < sz do
+    let b := byteAtU s pi
     if isWs b then
-      p := bump s p
+      if b == 10 then
+        pi := pi + 1
+        pLine := pLine + 1
+        pLineStart := pi
+        pHasTok := false
+      else
+        pi := pi + 1
       continue
-    if hasAt s p.i "--".toUTF8 then
-      while p.i < s.size && byteAt s p.i != 10 do p := { p with i := p.i + 1 }
+    if hasAtU s pi lineCommentMark then
+      while pi < sz && byteAtU s pi != 10 do pi := pi + 1
       continue
-    if hasAt s p.i "/-".toUTF8 then
-      p := skipBlockComment s p
+    if hasAtU s pi blockOpen then
+      let q := skipBlockComment s { i := pi, line := pLine, lineStart := pLineStart, hasTok := pHasTok }
+      pi := q.i
+      pLine := q.line
+      pLineStart := q.lineStart
+      pHasTok := q.hasTok
       continue
-    let start := p.i
-    let line := p.line
-    let column := p.i - p.lineStart
-    let first := !p.hasTok
-    let (kind, q) := token s p
+    let start := pi
+    let line := pLine.toNat
+    let column := (pi - pLineStart).toNat
+    let first := !pHasTok
+    let (kind, q) := token s { i := pi, line := pLine, lineStart := pLineStart, hasTok := pHasTok }
     -- A token always moves the lexer on.
-    let q := if q.i ≤ p.i then { q with i := p.i + 1 } else q
-    p := { q with hasTok := true }
-    out := out.push { kind, text := textOf s start p.i, line, endLine := p.line, column, firstOnLine := first }
+    pi := if q.i ≤ pi then pi + 1 else q.i
+    pLine := q.line
+    pLineStart := q.lineStart
+    pHasTok := true
+    out := out.push { kind, text := textOfU s start pi, line, endLine := pLine.toNat, column, firstOnLine := first }
   return out
 
 /-- The kind of every line of a Lean source file, from its tokens: a line a token touches is code
 (a string that spans lines makes each of its lines code), and any other line that is not blank
 holds only comment text. This reads interpolated strings such as `s!"{f "x"}"` right, which a
 quote-matching classifier cannot. `none` for a file that is not UTF-8. -/
-def lineKinds (s : ByteArray) : Option (Array LineKind) := do
-  let _ ← String.fromUTF8? s
-  let ranges := lineRanges s
+def lineKinds (s : @& ByteArray) : Option (Array LineKind) := do
+  let _ ← ByteSpan.fromUTF8? s (ByteSpan.whole s)
+  let ranges := lineRangesU s
   let mut code := Array.replicate ranges.size false
   for t in tokens s do
     for line in [t.line:t.endLine + 1] do
       if line ≥ 1 && line - 1 < code.size then code := code.set! (line - 1) true
   return (ranges.zip code).map fun ((a, b), c) =>
-    if allWs s a b then .blank else if c then .code else .comment
+    if allWsU s a b then .blank else if c then .code else .comment
 
 /-- Words that start a command when they open a line at the command column. -/
 def commands : Array String := #[

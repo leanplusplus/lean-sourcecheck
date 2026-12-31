@@ -1056,6 +1056,24 @@ def swiftWithoutAToolchainIsSaid : IO Unit := do
   expect s!"said so: {out.stderr}" (contains out.stderr "no Swift toolchain")
   expectEq "functions" (rowsAt (← stdoutJson out) ["functions", "functions"]).size 0
 
+def zeroCopyBytesAndLeanPos : IO Unit := do
+  -- 1-, 2-, 3-, and 4-byte UTF-8 + invalid continuation fallback via `decodeAt : UInt32 × USize`
+  let utf8Sample := "aα∀😀".toUTF8
+  expectEq "decodeAt 1B" (decodeAt utf8Sample 0) (97, (1 : USize))
+  expectEq "decodeAt 2B" (decodeAt utf8Sample 1) (0x03B1, (2 : USize))
+  expectEq "decodeAt 3B" (decodeAt utf8Sample 3) (0x2200, (3 : USize))
+  expectEq "decodeAt 4B" (decodeAt utf8Sample 6) (0x1F600, (4 : USize))
+  let badUtf8 := ByteArray.mk #[0x61, 0xFF, 0x62]
+  expectEq "decodeAt invalid" (decodeAt badUtf8 1) (0xFFFD, (1 : USize))
+  expectEq "textOfU 1B ascii" (textOfU utf8Sample 0 1) "a"
+  expectEq "textOfU multi-byte span" (textOfU utf8Sample 1 6) "α∀"
+  expectEq "textOfU invalid utf8 fallback" (textOfU badUtf8 0 3) "a\uFFFDb"
+  -- 4-scalar `LeanLang.Pos` (`USize`, `UInt32`, `USize`, `Bool`)
+  let p0 : LeanLang.Pos := {}
+  let p1 := LeanLang.bump "x\ny".toUTF8 p0
+  let p2 := LeanLang.bump "x\ny".toUTF8 p1
+  expectEq "Pos after newline" (p2.i, p2.line, p2.lineStart, p2.hasTok) ((2 : USize), (2 : UInt32), (2 : USize), false)
+
 /-! ## Running -/
 
 def tests : List (String × IO Unit) :=
@@ -1085,7 +1103,8 @@ def tests : List (String × IO Unit) :=
     ("Lean mangling", leanMangling),
     ("supported languages", supportedLanguages),
     ("Swift --diff keeps functions with a changed line", swiftReadsChangedFunctionsOnly),
-    ("Swift without a toolchain is said", swiftWithoutAToolchainIsSaid) ] ++
+    ("Swift without a toolchain is said", swiftWithoutAToolchainIsSaid),
+    ("zero-copy ByteSpan textOfU, decodeAt USize, and 4-scalar LeanLang.Pos", zeroCopyBytesAndLeanPos) ] ++
   swiftCases.map (fun (name, source, expected) => (s!"Swift {name}", do
     let dir ← fixture
     write (dir / "a.swift") source

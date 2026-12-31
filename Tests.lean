@@ -121,9 +121,17 @@ def main : IO UInt32 := do
   -- End-to-end negative controls for all 5 trust-point categories via SourceCheck/Inspect.lean
   let repoRoot ← IO.currentDir
   let inspectScript := repoRoot / "SourceCheck" / "Inspect.lean"
+  let selfTc := (← IO.FS.readFile (repoRoot / "lean-toolchain")).trimAscii.toString
   let tcList ← IO.Process.output { cmd := "elan", args := #["toolchain", "list"] }
-  let lnppTc := "leanplusplus/lean4:v4.38.0-lnpp.2"
-  let hasLnpp := tcList.exitCode == 0 && (tcList.stdout.splitOn lnppTc).length > 1
+  let lnppTc :=
+    if selfTc.startsWith "leanplusplus/lean4:" then selfTc
+    else if tcList.exitCode == 0 && (tcList.stdout.splitOn "leanplusplus/lean4:v4.38.0-lnpp.4").length > 1 then
+      "leanplusplus/lean4:v4.38.0-lnpp.4"
+    else
+      "leanplusplus/lean4:v4.38.0-lnpp.3"
+  let hasLnpp :=
+    selfTc.startsWith "leanplusplus/lean4:" ||
+    (tcList.exitCode == 0 && (tcList.stdout.splitOn lnppTc).length > 1)
   let testDir : System.FilePath := repoRoot / ".lake" / "build" / "tmp_trust_points_negctrl"
   let _ ← IO.Process.output { cmd := "rm", args := #["-rf", testDir.toString] }
   IO.FS.createDirAll (testDir / "NegCtrl")

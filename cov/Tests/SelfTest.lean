@@ -2550,7 +2550,10 @@ end SecretDemo
   let elabCheckSrc := "import Lean
 import LeanCov.DoSyntax
 
-@[reducible] def Lean.effectThen.{u} {β : Type} {α : Type u} (_ : β) (k : Unit → α) : α := k ()
+open Lean Elab Command in
+run_cmd do
+  unless (← getEnv).contains `Lean.effectThen do
+    elabCommand (← `(@[reducible] def Lean.effectThen.{u} {β : Type} {α : Type u} (_ : β) (k : Unit → α) : α := k ()))
 
 def probeTerm (x : Nat) : Nat :=
   if x > 0 then (leancov_term% 0 (x + 1)) else (leancov_term% 1 (0))
@@ -2588,10 +2591,16 @@ run_cmd do
   check "DoSyntax emits Lean.effectThen + LeanCov.mark (no LeanCov.hit closure)" (elabOut.exitCode == 0)
     s!"{elabOut.stdout}{elabOut.stderr}"
 
-  -- 3. End-to-end @[secret] integration test against `leanplusplus/lean4:v4.38.0-lnpp.2` when installed
+  -- 3. End-to-end @[secret] integration test against the active Lean++ toolchain
+  let selfTc := (← IO.FS.readFile "lean-toolchain").trimAscii.toString
   let tcOut ← IO.Process.output { cmd := "elan", args := #["toolchain", "list"] }
-  let lnppTc := "leanplusplus/lean4:v4.38.0-lnpp.2"
-  if tcOut.exitCode == 0 && (tcOut.stdout.splitOn lnppTc).length > 1 then
+  let lnppTc :=
+    if selfTc.startsWith "leanplusplus/lean4:" then selfTc
+    else if tcOut.exitCode == 0 && (tcOut.stdout.splitOn "leanplusplus/lean4:v4.38.0-lnpp.4").length > 1 then
+      "leanplusplus/lean4:v4.38.0-lnpp.4"
+    else
+      "leanplusplus/lean4:v4.38.0-lnpp.3"
+  if selfTc.startsWith "leanplusplus/lean4:" || (tcOut.exitCode == 0 && (tcOut.stdout.splitOn lnppTc).length > 1) then
     let pkg := dir / "secret_pkg"
     let staged := dir / "secret_staged"
     let sitesFile := dir / "secret_sites.json"
